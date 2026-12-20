@@ -71,7 +71,7 @@ Decisions the user made (no start cap, penalty policy, MindOpt results private, 
 
 Validation has moved from perturbed copies of the pack to the Capital Programme Optimiser's real 233-project GPS27 scenarios (data under the gitignored `private/`). The target is COPT's logged solve times. How we iterate toward them (scoreboard, KPI, screen, full campaign, review, converge or back-off rules, ranked backlog) is in [ITERATION_LOOP.md](ITERATION_LOOP.md).
 
-## 3b. Status (2026-10-17)
+## 3b. Status (2026-12-20)
 
 | Phase | Status |
 |---|---|
@@ -84,6 +84,8 @@ Validation has moved from perturbed copies of the pack to the Capital Programme 
 | Real data (3a) | **KPI 0.934** (official 3-seed runs, plus E34/E36 low-priority concurrent proofs on the two P95 scenarios; a lower bound since s2000_P50 is unproven). CFADS family **0.55**: the median beats COPT on all four (P50 0.77, P50high 0.48, P95 0.88, P95high 0.29). Flat-envelope family 2.68 (COPT faster: the near-optimal plateau resists branching, engines and parallelism, E31/E33/E35). See EXPERIMENTS.md |
 | Distribution layers (2026-10-19) | **Done (E44-E57).** `capopt.layers`: a PV floor, soft shortfall rows (fixed or endogenous base), a worst-case term and hard bands, all linear with continuous slack, so the decomposition and the presets carry over. The presets add 5 rounds of shortfall MIR cuts (E55). **Defaults:** class soft x = 0.01%; region = the user's early-horizon population profile (population share at years 5 and 10, ±10%, E56); INC dimension tilt optional, from its frontier. **Final table (E54, 10 scenarios):** 0.2-1.1% of PV; certified 1% cold on 9 of 10 within 2 minutes (16-109 s), 0.5% on 6 of 10. Open: s1750 and CFADS-P95 at 0.5% |
 | 6 Evolve-a-heuristic | Designed (`docs/research/AI_MATH_RESULTS.md`), not started |
+| Practitioner capabilities (2026-10-20) | **Done (E58-E66).** Forced windows, sequencing rules, benefit shapes and growth, the cost of overrides, warm starts across funding envelopes, the time-to-gap table and the optioneering loop. `warm_triage` is on in both presets (E66). See ITERATION_LOOP.md |
+| Grand plan (from 2026-12-20) | **In progress.** Goal: roughly halve solve times across every funding family (s1500, s1750, s2000, CFADS, CFADS-DS), tracked on a ladder of gaps. Stored runs show cold certified solves are limited by the schedule (1-2% of the time comes after the last improvement) and 1e-5 proofs by the bound (30-82%). Plan, research review and experiment queue: [GRAND_PLAN.md](GRAND_PLAN.md); progress: [PROGRESS.md](PROGRESS.md). Step 0 done (E67): `highspy` pinned below 1.16, because HiGHS 1.16.1 resets the `objective_bound` cutoff for MIP solves |
 | Certified-gap presets (2026-10-17) | **Done (E37-E42).** `solve(preset="1pct" / "0.5pct")` and `capopt solve --preset`: stop at a certified gap over every last year. Final table (10 scenarios, 3 seeds, load-clean; EXPERIMENTS.md "Final table"): **warm** 1% in 0.2-0.4 s, 0.5% in 0.2-5.6 s; **model iteration** (edit 1-5 projects, previous plan repaired) median 1.6 s to 1%, 3.0 s to 0.5%; **cold** 1% in 7-28 s and 0.5% in 8-78 s on 9 of 10, s1750_P95 the outlier (40 to more than 300 s, depending on the seed). Cold is limited by finding a good schedule; the next step there is a new primal method (H10/H14), not tuning |
 
 ## 4. Benchmark protocol

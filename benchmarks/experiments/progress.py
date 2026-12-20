@@ -1,0 +1,424 @@
+"""Grand-plan progress tracking (docs/GRAND_PLAN.md, lane M): profiles of stored runs, the scoreboard history, charts.
+
+    python benchmarks/experiments/progress.py profile <campaign> [<campaign> ...]     where each solve's time goes
+    python benchmarks/experiments/progress.py ladder <campaign> [<campaign> ...]      seconds to each certified gap
+    python benchmarks/experiments/progress.py snapshot <label> --date 2026-10-17 [--presets c1,c2] [--proofs c3,c4]
+           [--arms p1,p05] [--note "..."]                                             add a scoreboard snapshot
+    python benchmarks/experiments/progress.py report                                  rebuild docs/PROGRESS.md + charts
+
+Campaigns are folders under private/cpo/results/ (real data, gitignored). `profile` and `ladder` only read stored
+records, so they run at any machine load. `snapshot` writes per-scenario medians (aggregates, as in EXPERIMENTS.md)
+to benchmarks/progress/history.csv, which `report` turns into docs/PROGRESS.md and docs/progress/*.svg.
+
+Preset campaigns hold runs labelled <scenario>__<arm>__<warm|cold>__seed<k>; proof campaigns hold
+CPO233_<scenario>__<config>__seed<k> with a .trace.jsonl of incumbents ("obj") and global bounds ("bound").
+"""
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+import re
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CPO = Path(os.environ.get("CAPOPT_CPO", ROOT / "private" / "cpo"))
+HISTORY = ROOT / "benchmarks" / "progress" / "history.csv"
+DOC = ROOT / "docs" / "PROGRESS.md"
+CHARTS = ROOT / "docs" / "progress"
+
+# the whole stack (user, 2026-12-20): flat envelopes incl. the s1500 pair, CFADS, CFADS after debt service
+SCENARIOS = ["s1500_P50", "s1500_P50high", "s1750_P50", "s1750_P95", "s2000_P50", "s2000_P50high",
+             "cfads_P50", "cfads_P95", "cfadsds_P50", "cfadsds_P50high", "cfadsds_P95", "cfadsds_P95high"]
+# COPT 8.0.1's logged solve times to gap 1e-5 (warm-started, single runs, solver time only; EXPERIMENTS.md, official
+# KPI). They cannot be re-measured: the evaluation licence has expired.
+COPT_LOGGED = {"s2000_P50high": 56.0, "s2000_P50": 108.0, "cfadsds_P50": 272.0, "cfadsds_P50high": 491.0,
+               "cfadsds_P95": 433.0, "cfadsds_P95high": 1770.0}
+GAPS = [1e-2, 5e-3, 1e-3, 1e-4, 3e-5, 1e-5]
+PRESET_METRICS = {("cold", "p1"): "cold_1pct", ("cold", "p05"): "cold_05pct",
+                  ("warm", "p1"): "warm_1pct", ("warm", "p05"): "warm_05pct"}
+FIELDS = ["snapshot", "date", "metric", "scenario", "seconds", "n", "unreached", "cap", "source", "note"]
+SHIFT = 10.0  # seconds, as in the primary KPI
+
+NZTA = {"dark_blue": "#19456B", "lime": "#AFBD22", "red": "#CA4142", "taupe": "#908070", "mid_blue": "#2575AE",
+        "turquoise": "#008B97", "dark_green": "#197D5D", "amber": "#CF8B2D", "plum": "#954F72", "black": "#000000",
+        "taupe_text": "#736659", "grid": "#EAE5E0", "border": "#D9D3CC", "taupe_tint": "#C9C0B7"}
+CATEGORICAL = ["#19456B", "#CF8B2D", "#008B97", "#954F72", "#197D5D", "#2575AE", "#908070"]
+
+
+def _arg(flag: str, default: str) -> str:
+    return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else default
+
+
+def _scenario(label: str) -> str:
+    return label.split("__")[0].replace("CPO233_", "")
+
+
+def _records(campaign: str):
+    for f in sorted((CPO / "results" / campaign).glob("*__seed*.json")):
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict) and "seconds" in rec:
+            yield f, rec
+
+
+def shifted_geomean(values: list[float], shift: float = SHIFT) -> float:
+    return math.exp(sum(math.log(v + shift) for v in values) / len(values)) - shift
+
+
+# ---------------------------------------------------------------------------------------------------- profile
+
+
+def phase_profile(rec: dict) -> dict:
+    """Where one stored solve's wall time went: the ramp-up (from the log), the first schedule, the last improvement."""
+    trace = rec.get("trace") or []
+    ramp = None
+    for line in rec.get("log", []):
+        m = re.search(r"ramp-up: .*?([\d.]+)s", line)
+        if m:
+            ramp = float(m.group(1))
+            break
+    lns = [tuple(int(x) for x in m.groups()) for line in rec.get("log", [])
+           if (m := re.search(r"lns: (\d+) sub-MIPs, (\d+) improvements", line))]
+    tried, won = sum(a for a, _ in lns), sum(b for _, b in lns)
+    return {"seconds": rec["seconds"], "proven": bool(rec.get("proven")), "ramp": ramp,
+            "first": trace[0][0] if trace else None, "last": trace[-1][0] if trace else None,
+            "improvements": len(trace), "lns_tried": tried, "lns_won": won,
+            "contended": bool(rec.get("load") and rec["load"].get("contended"))}
+
+
+def _med(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else float("nan")
+
+
+def profile(campaigns: list[str]) -> str:
+    rows: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for c in campaigns:
+        for f, rec in _records(c):
+            parts = f.stem.split("__")
+            rows[(_scenario(f.stem), "__".join(parts[1:-1]))].append(phase_profile(rec))
+    lines = ["| Scenario | Run | n | Total s | Ramp-up s | First schedule s | Last improvement s | Before first | "
+             "After last | LNS wins | Proven |", "|" + "---|" * 11]
+    for (sc, arm), ps in sorted(rows.items()):
+        tot, first, last = _med([p["seconds"] for p in ps]), _med([p["first"] for p in ps]), _med([p["last"] for p in ps])
+        tried, won = sum(p["lns_tried"] for p in ps), sum(p["lns_won"] for p in ps)
+        lines.append(f"| {sc} | {arm} | {len(ps)} | {tot:.1f} | {_med([p['ramp'] for p in ps]):.1f} | {first:.1f} | {last:.1f} | "
+                     f"{first / tot:.0%} | {(tot - last) / tot:.0%} | {f'{won / tried:.0%}' if tried else '-'} | "
+                     f"{sum(p['proven'] for p in ps)}/{len(ps)} |")
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------------------------------------- ladder
+
+
+def gap_times(trace_file: Path, gaps: list[float] = GAPS) -> tuple[dict[float, float], float, float | None]:
+    """Seconds at which a run's certified gap (incumbent against the global bound) first reached each level.
+    Returns (hits, the time of the last event, the final gap)."""
+    obj = bound = None
+    hits: dict[float, float] = {}
+    t = 0.0
+    with open(trace_file, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            e = json.loads(line)
+            t = e["t"]
+            if "obj" in e:
+                obj = e["obj"] if obj is None else min(obj, e["obj"])
+            if "bound" in e:
+                bound = e["bound"] if bound is None else max(bound, e["bound"])
+            if obj is not None and bound is not None:
+                gap = (obj - bound) / abs(obj)
+                for g in gaps:
+                    if g not in hits and gap <= g:
+                        hits[g] = t
+    final = None if obj is None or bound is None else (obj - bound) / abs(obj)
+    return hits, t, final
+
+
+def ladder_rows(campaigns: list[str]) -> dict[str, list[tuple[dict[float, float], float, float | None]]]:
+    rows: dict[str, list] = defaultdict(list)
+    for c in campaigns:
+        for f in sorted((CPO / "results" / c).glob("*__seed*.trace.jsonl")):
+            hits, end, final = gap_times(f)
+            rec_file = f.with_name(f.name.replace(".trace.jsonl", ".json"))
+            if rec_file.exists():  # the trace can end before the closing bound event: a proven run reached its gap
+                rec = json.loads(rec_file.read_text(encoding="utf-8"))
+                target = rec.get("options", {}).get("rel_gap")
+                if rec.get("proven") and target is not None:
+                    for g in GAPS:
+                        if g >= target * 0.999:
+                            hits.setdefault(g, rec["seconds"])
+            rows[_scenario(f.name)].append((hits, end, final))
+    return rows
+
+
+def _ladder_cell(runs: list, g: float) -> tuple[float, int]:
+    """Median seconds to gap g over the seeds; a seed that never got there counts at its last event time."""
+    ts = [hits.get(g, end) for hits, end, _ in runs]
+    return statistics.median(ts), sum(g not in hits for hits, _, _ in runs)
+
+
+def ladder(campaigns: list[str]) -> str:
+    rows = ladder_rows(campaigns)
+    lines = ["| Scenario | n | " + " | ".join(f"{g:.0e}" for g in GAPS) + " | COPT logged (1e-5) |", "|" + "---|" * (len(GAPS) + 3)]
+    for sc in sorted(rows, key=lambda s: SCENARIOS.index(s) if s in SCENARIOS else 99):
+        cells = []
+        for g in GAPS:
+            med, miss = _ladder_cell(rows[sc], g)
+            cells.append(f"{'>' if miss * 2 >= len(rows[sc]) else ''}{med:.0f}{'*' if miss else ''}")
+        copt = COPT_LOGGED.get(sc)
+        lines.append(f"| {sc} | {len(rows[sc])} | " + " | ".join(cells) + f" | {f'{copt:.0f}' if copt else '-'} |")
+    return "\n".join(lines) + "\n\n`>` = most seeds did not reach it (time shown is the run's end); `*` = some seeds did not."
+
+
+# --------------------------------------------------------------------------------------------------- snapshot
+
+
+def _read_history() -> list[dict]:
+    if not HISTORY.exists():
+        return []
+    with open(HISTORY, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _write_history(rows: list[dict]) -> None:
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+
+
+def snapshot(label: str) -> None:
+    date, note = _arg("--date", ""), _arg("--note", "")
+    presets = [c for c in _arg("--presets", "").split(",") if c]
+    proofs = [c for c in _arg("--proofs", "").split(",") if c]
+    arms = _arg("--arms", "p1,p05").split(",")
+    new: list[dict] = []
+    for c in presets:
+        groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        for f, rec in _records(c):
+            sc, arm, mode, _ = f.stem.split("__")
+            if arm in arms and (mode, arm) in PRESET_METRICS:
+                groups[(PRESET_METRICS[(mode, arm)], sc)].append(rec)
+        for (metric, sc), recs in sorted(groups.items()):
+            ts = [r["seconds"] if r["proven"] else r["time_limit"] for r in recs]
+            new.append({"metric": metric, "scenario": sc, "seconds": f"{statistics.median(ts):.2f}", "n": len(ts),
+                        "unreached": sum(not r["proven"] for r in recs), "cap": f"{recs[0]['time_limit']:.0f}", "source": c})
+    for c in proofs:
+        for sc, runs in sorted(ladder_rows([c]).items()):
+            for g in GAPS:
+                if g >= 5e-3:
+                    continue
+                med, miss = _ladder_cell(runs, g)
+                new.append({"metric": f"proof_{g:.0e}", "scenario": sc, "seconds": f"{med:.2f}", "n": len(runs),
+                            "unreached": miss, "cap": "", "source": c})
+    for r in new:
+        r.update(snapshot=label, date=date, note=note)
+    latest = {(r["metric"], r["scenario"]): r for r in new}  # a later campaign replaces an earlier one's rows
+    new = list(latest.values())
+    kept = [r for r in _read_history() if r["snapshot"] != label]
+    _write_history(kept + new)
+    print(f"{label}: {len(new)} rows -> {HISTORY}")
+
+
+# ----------------------------------------------------------------------------------------------------- report
+
+
+def _pivot(rows: list[dict], metric: str) -> tuple[list[str], dict[str, dict[str, dict]]]:
+    snaps: list[str] = []
+    table: dict[str, dict[str, dict]] = defaultdict(dict)
+    for r in rows:
+        if r["metric"] == metric:
+            if r["snapshot"] not in snaps:
+                snaps.append(r["snapshot"])
+            table[r["scenario"]][r["snapshot"]] = r
+    return snaps, table
+
+
+def _cell(r: dict | None) -> str:
+    if r is None:
+        return "-"
+    miss, n = int(r["unreached"]), int(r["n"])
+    return f"{'>' if miss * 2 >= n else ''}{float(r['seconds']):.1f}{'*' if miss else ''}"
+
+
+def _style(ax) -> None:
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(NZTA["border"])
+    ax.tick_params(colors=NZTA["taupe_text"], labelsize=9)
+    ax.grid(axis="y", color=NZTA["grid"], linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _save(fig, name: str) -> None:
+    CHARTS.mkdir(parents=True, exist_ok=True)
+    fig.savefig(CHARTS / name, format="svg", metadata={"Date": None, "Creator": None}, bbox_inches="tight")
+
+
+def _charts(rows: list[dict]) -> list[str]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.family": ["Arial", "DejaVu Sans"], "svg.hashsalt": "capopt", "svg.fonttype": "none"})
+    made = []
+    # 1. certified solve time by scenario, one bar per snapshot; a tick at half of the first snapshot
+    for metric, title in (("cold_1pct", "Cold start: seconds to a schedule certified within 1%"),
+                          ("cold_05pct", "Cold start: seconds to a schedule certified within 0.5%")):
+        snaps, table = _pivot(rows, metric)
+        scs = [s for s in SCENARIOS if s in table]
+        if not scs:
+            continue
+        fig, ax = plt.subplots(figsize=(9.2, 3.6))
+        width = 0.8 / len(snaps)
+        for i, sn in enumerate(snaps):
+            ys = [float(table[s][sn]["seconds"]) if sn in table[s] else 0.0 for s in scs]
+            xs = [j - 0.4 + width * (i + 0.5) for j in range(len(scs))]
+            ax.bar(xs, ys, width * 0.92, color=CATEGORICAL[i % len(CATEGORICAL)], label=sn)
+            for x, s in zip(xs, scs):
+                r = table[s].get(sn)
+                if r is not None and int(r["unreached"]) * 2 >= int(r["n"]):
+                    ax.text(x, float(r["seconds"]) * 0.9, "not reached", ha="center", va="top", fontsize=7,
+                            color="white", rotation=90)
+        for j, s in enumerate(scs):
+            first = next((table[s][sn] for sn in snaps if sn in table[s]), None)
+            if first is not None:
+                ax.hlines(float(first["seconds"]) / 2, j - 0.42, j + 0.42, colors=NZTA["red"], linewidth=1.4,
+                          label="half of the first snapshot" if j == 0 else None)
+        ax.set_yscale("log")
+        ax.set_xticks(range(len(scs)), scs, rotation=30, ha="right")
+        ax.set_ylabel("seconds (log scale)", color=NZTA["taupe_text"], fontsize=9)
+        ax.set_title(title, color=NZTA["dark_blue"], fontsize=11, loc="left", fontweight="bold")
+        ax.legend(frameon=False, fontsize=8, labelcolor=NZTA["taupe_text"], ncols=3, loc="upper right")
+        _style(ax)
+        _save(fig, f"{metric}.svg")
+        plt.close(fig)
+        made.append(f"{metric}.svg")
+    # 2. the gap ladder of the latest snapshot that has proof runs: seconds to each gap, with COPT's logged time
+    proof = [r for r in rows if r["metric"].startswith("proof_")]
+    if proof:
+        latest = proof[-1]["snapshot"]
+        by: dict[str, dict[float, dict]] = defaultdict(dict)
+        for r in proof:
+            if r["snapshot"] == latest:
+                by[r["scenario"]][float(r["metric"].split("_")[1])] = r
+        fig, ax = plt.subplots(figsize=(9.2, 4.0))
+        for i, sc in enumerate(s for s in SCENARIOS if s in by):
+            gs = sorted(by[sc], reverse=True)
+            col = CATEGORICAL[i % len(CATEGORICAL)]
+            ax.plot(range(len(gs)), [float(by[sc][g]["seconds"]) for g in gs], marker="o", color=col, linewidth=1.8, label=sc)
+            for k, g in enumerate(gs):
+                if int(by[sc][g]["unreached"]) * 2 >= int(by[sc][g]["n"]):
+                    ax.plot(k, float(by[sc][g]["seconds"]), marker="o", markerfacecolor="white", color=col)
+            if sc in COPT_LOGGED:
+                ax.plot(len(gs) - 1 + 0.18, COPT_LOGGED[sc], marker="D", color=col, markeredgecolor=NZTA["black"],
+                        markersize=7, linestyle="none")
+        ax.plot([], [], marker="D", color=NZTA["taupe_tint"], markeredgecolor=NZTA["black"], linestyle="none",
+                label="COPT logged time to 1e-5")
+        ax.plot([], [], marker="o", markerfacecolor="white", color=NZTA["taupe"], linestyle="none", label="not reached (run end)")
+        gs = sorted({g for d in by.values() for g in d}, reverse=True)
+        ax.set_xticks(range(len(gs)), [f"{g:.0e}" for g in gs])
+        ax.set_yscale("log")
+        ax.set_xlabel("certified relative gap", color=NZTA["taupe_text"], fontsize=9)
+        ax.set_ylabel("seconds (log scale)", color=NZTA["taupe_text"], fontsize=9)
+        ax.set_title(f"Warm proof runs: seconds to each certified gap ({latest})", color=NZTA["dark_blue"], fontsize=11,
+                     loc="left", fontweight="bold")
+        ax.legend(frameon=False, fontsize=8, labelcolor=NZTA["taupe_text"], ncols=2)
+        _style(ax)
+        _save(fig, "gap_ladder.svg")
+        plt.close(fig)
+        made.append("gap_ladder.svg")
+    # 3. the headline over snapshots: shifted geometric mean over the scenarios every snapshot covers
+    fig, ax = plt.subplots(figsize=(9.2, 3.2))
+    drew = False
+    for i, (metric, name) in enumerate((("cold_1pct", "cold 1%"), ("cold_05pct", "cold 0.5%"), ("warm_05pct", "warm 0.5%"))):
+        snaps, table = _pivot(rows, metric)
+        common = [s for s in table if all(sn in table[s] for sn in snaps)]
+        if not common or not snaps:
+            continue
+        ys = [shifted_geomean([float(table[s][sn]["seconds"]) for s in common]) for sn in snaps]
+        ax.plot(range(len(snaps)), ys, marker="o", color=CATEGORICAL[i], linewidth=2, label=f"{name} ({len(common)} scenarios)")
+        ax.set_xticks(range(len(snaps)), snaps, rotation=20, ha="right")
+        drew = True
+    if drew:
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel("shifted geometric mean, s", color=NZTA["taupe_text"], fontsize=9)
+        ax.set_title("Headline over time (scenarios common to every snapshot)", color=NZTA["dark_blue"], fontsize=11,
+                     loc="left", fontweight="bold")
+        ax.legend(frameon=False, fontsize=8, labelcolor=NZTA["taupe_text"])
+        _style(ax)
+        _save(fig, "headline.svg")
+        made.append("headline.svg")
+    plt.close(fig)
+    return made
+
+
+def report() -> None:
+    rows = _read_history()
+    snaps: list[str] = []
+    meta: dict[str, dict] = {}
+    for r in rows:
+        if r["snapshot"] not in snaps:
+            snaps.append(r["snapshot"])
+            meta[r["snapshot"]] = r
+    out = ["# Progress against the grand plan", "",
+           "Generated by `python benchmarks/experiments/progress.py report` from `benchmarks/progress/history.csv`. "
+           "Do not edit by hand. Plan: [GRAND_PLAN.md](GRAND_PLAN.md); experiments: [EXPERIMENTS.md](EXPERIMENTS.md).", "",
+           "Each snapshot is a set of stored campaign runs on this 20-core machine, median over seeds. A run that did not "
+           "reach its target counts at its time limit (`>` = most seeds did not reach it, `*` = some did not). "
+           "COPT's logged times are fixed references: single warm-started runs, solver time only, and they cannot be "
+           "re-measured.", "", "## Snapshots", "", "| Snapshot | Date | Note |", "|---|---|---|"]
+    out += [f"| {sn} | {meta[sn]['date']} | {meta[sn]['note']} |" for sn in snaps]
+    made = _charts(rows)
+    if "headline.svg" in made:
+        out += ["", "## Headline", "", "![Headline over time](progress/headline.svg)"]
+    names = {"cold_1pct": "Cold start, certified within 1%", "cold_05pct": "Cold start, certified within 0.5%",
+             "warm_1pct": "Warm start, certified within 1%", "warm_05pct": "Warm start, certified within 0.5%",
+             "proof_1e-03": "Warm proof runs, gap 1e-3", "proof_1e-04": "Warm proof runs, gap 1e-4",
+             "proof_3e-05": "Warm proof runs, gap 3e-5", "proof_1e-05": "Warm proof runs, gap 1e-5 (COPT's stopping point)"}
+    for metric, title in names.items():
+        msnaps, table = _pivot(rows, metric)
+        if not msnaps:
+            continue
+        out += ["", f"## {title}", ""]
+        if f"{metric}.svg" in made:
+            out += [f"![{title}](progress/{metric}.svg)", ""]
+        if metric == "proof_1e-05" and "gap_ladder.svg" in made:
+            out += ["![Seconds to each certified gap](progress/gap_ladder.svg)", ""]
+        copt = metric == "proof_1e-05"
+        out += ["| Scenario | " + " | ".join(msnaps) + (" | COPT logged |" if copt else " |"),
+                "|" + "---|" * (len(msnaps) + 1 + copt)]
+        for sc in [s for s in SCENARIOS if s in table]:
+            line = f"| {sc} | " + " | ".join(_cell(table[sc].get(sn)) for sn in msnaps)
+            out.append(line + (f" | {COPT_LOGGED[sc]:.0f} |" if copt and sc in COPT_LOGGED else " | - |" if copt else " |"))
+        common = [s for s in table if all(sn in table[s] for sn in msnaps)]
+        if common:
+            sg = [f"{shifted_geomean([float(table[s][sn]['seconds']) for s in common]):.1f}" for sn in msnaps]
+            out.append(f"| **shifted geo. mean** ({len(common)} common scenarios) | " + " | ".join(sg) + (" | |" if copt else " |"))
+    DOC.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+    print(f"{DOC}: {len(snaps)} snapshots, charts: {', '.join(made) or 'none'}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    names = [a for a in sys.argv[2:] if not a.startswith("--")]
+    if cmd == "profile":
+        print(profile(names))
+    elif cmd == "ladder":
+        print(ladder(names))
+    elif cmd == "snapshot":
+        snapshot(sys.argv[2])
+    elif cmd == "report":
+        report()
+    else:
+        print(__doc__)
