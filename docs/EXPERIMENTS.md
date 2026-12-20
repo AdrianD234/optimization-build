@@ -1556,7 +1556,7 @@ Plan, research review and the ranked queue: [GRAND_PLAN.md](GRAND_PLAN.md). Scor
   On the flat envelope capopt reaches 1e-4 in about 25 s; **the whole deficit to COPT sits between 3e-5 and 1e-5**, the plateau of near-equal schedules. In these proof runs 30-82% of the time comes after the last improvement, so bound-side work can pay here, and only here.
 * **Verdict**: two separate fronts. Lane P (the schedule) targets the cold certified solves; lane D (the bound) targets the last decade of the gap ladder. The October snapshot is the first row of PROGRESS.md.
 
-### E68-E71: the cold schedule race (offline evidence; the timed screen is E72)
+### E68-E71: the cold schedule race (offline evidence; the timed screen follows)
 
 All four ideas come from the stored cold preset runs (final presets table, 60 runs) and from one-thread experiments on schedules taken from their traces. They are options on `solve`, off by default. No timing below comes from a parallel run.
 
@@ -1589,4 +1589,5 @@ All four ideas come from the stored cold preset runs (final presets table, 60 ru
 | 0.4% | 7.2 | 3.4 | 4.0 (1.2x) | 8.0 (2.3x) |
 
   The crossover frees the projects any improvement moved (57-114 of 233) and lets each move only inside the span of starts the schedules give it. It needs up to 3 s, so per second it yields 4-5 times an ordinary neighbourhood at the 1% and 0.4% levels. In the solver every improving sub-MIP result, kept or not, goes into a ring of 8 shared by the workers, and the crossover is one more neighbourhood kind for the adaptive selection.
-* **Not yet known**: whether any of this shortens a 20-worker solve. Parallel runs made while another job held 7 of the 20 cores were too noisy to read and are not reported. The screen (E72) runs on a quiet machine.
+* **Lazy ramp-up (`lazy_rampup`, with `cold_seed`).** The root LP bound is 0.04-0.46% below the reference on these scenarios, so at the 1% target it certifies a good schedule by itself, and strong branching (3-8 s on all 20 workers, longer when LNS holds 12 of them) buys nothing. With the option the tree is built only once the schedule is within 2 x the target gap of the root bound, or has stalled for 5 s; until then the tree's 8 workers run LNS in one-second turns.
+* **Not yet known**: whether any of this shortens a 20-worker solve. Parallel runs made while another job held 7 of the 20 cores were too noisy to read and are not reported. The screen runs on a quiet machine.
