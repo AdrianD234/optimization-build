@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Capital-programme scheduling optimiser built on HiGHS: decomposition, problem-specific heuristics and a benchmark harness against MindOpt."
 requires-python = ">=3.10"
 license = { text = "MIT" }
-dependencies = ["numpy>=1.26", "highspy>=1.11", "numba>=0.60"]
+# highspy < 1.16: HiGHS 1.16.1 resets objective_bound (capopt's MIP cutoff) to infinity for MIP solves, and 1.16.0
+# makes the MIP solver parallel by default (untested with capopt's own worker pool). See tests/test_highs_cutoff.py.
+dependencies = ["numpy>=1.26", "highspy>=1.11,<1.16", "numba>=0.60"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-timeout>=2", "ruff>=0.6"]

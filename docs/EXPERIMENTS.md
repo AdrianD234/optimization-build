@@ -1526,3 +1526,32 @@ The user is preparing a practitioner's report that presents capopt as a rapid op
   Faster in 9 of 16, slower in 2 (single seeds of the seed-noisy s1750 scenarios, +20% and +53%), unchanged in 5; shifted geometric mean 74 → 55 s (-27%). Over all 60 edits the medians are unchanged (1.6 s to 1%, 3.1 s to 0.5%) and the shifted geometric means fall 13% (1%) and 5% (0.5%).
 * **Across funding envelopes (E63)**: 1% in 10-26 s instead of 92-232 s, and no runaway pool count (the untriaged runs exhausted commit memory on a busy machine).
 * **Verdict: adopted.** Both presets now set `warm_triage=True`. Tests: the presets triage a poor warm plan and stay certified against brute force; the concurrent-proofs test runs the preset's options with triage off. To turn it off with a preset, pass the preset's options explicitly (an argument equal to `solve()`'s default does not override a preset).
+
+## Grand plan (from 2026-12-20)
+
+Plan, research review and the ranked queue: [GRAND_PLAN.md](GRAND_PLAN.md). Scoreboard over time: [PROGRESS.md](PROGRESS.md) (`benchmarks/experiments/progress.py`). Scope is every funding family, including the s1500 pair, on a ladder of gaps (user, 2026-12-20). COPT cannot be re-run (its licence has expired), so its logged times are fixed references.
+
+### E67: protect the baseline, and where the time goes (stored runs only)
+
+* **HiGHS cutoff.** HiGHS 1.16.1 resets the `objective_bound` option to infinity for MIP solves, with only a log warning (ERGO-Code/HiGHS PR 3787). capopt passes the shared incumbent through that option in proof leaves and in every LNS sub-MIP. Results would stay correct, because leaves are still stopped by the interrupt callback, but the in-tree pruning would be lost. The stored results were made with highspy 1.15.1 and are unaffected; `pyproject.toml` allowed any version from 1.11, so CI and fresh installs would have picked up 1.16.1. **Now pinned below 1.16**, with `tests/test_highs_cutoff.py` failing loudly if the pin is lifted before the cutoff is passed another way.
+* **Profile of the stored cold preset runs** (final presets table, 3 seeds; `progress.py profile final_presets`). Medians over the ten scenarios:
+
+| Preset | Before the first schedule | Improving phase | After the last improvement |
+|---|---|---|---|
+| 1% | 47% of the solve | 52% | 1% |
+| 0.5% | 24% | 64% | 2% |
+
+  The first schedule appears about a second after the ramp-up ends (ramp-up 3-8 s). Cold certified solves are limited by the schedule, not by the bound: bound-side work cannot shorten them.
+* **Gap ladder of the stored proof runs** (official KPI and E36: warm from the CPO's plan, 3 or more seeds; `progress.py ladder kpi_official e36_lowprio`). Median seconds to each certified gap:
+
+| Scenario | 1e-3 | 1e-4 | 3e-5 | 1e-5 | COPT logged, 1e-5 |
+|---|---|---|---|---|---|
+| s2000_P50 | 24 | 26 | 61 | >296 | 108 |
+| s2000_P50high | 25 | 25 | 37 | 135 (2 of 3 seeds) | 56 |
+| cfadsds_P50 | 81 | 191 | 207 | 207 | 272 |
+| cfadsds_P50high | 77 | 179 | 183 | 221 | 491 |
+| cfadsds_P95 (E36) | 103 | 183 | 317 | 378 | 433 |
+| cfadsds_P95high (E36) | 113 | 201 | 260 | 504 | 1,770 |
+
+  On the flat envelope capopt reaches 1e-4 in about 25 s; **the whole deficit to COPT sits between 3e-5 and 1e-5**, the plateau of near-equal schedules. In these proof runs 30-82% of the time comes after the last improvement, so bound-side work can pay here, and only here.
+* **Verdict**: two separate fronts. Lane P (the schedule) targets the cold certified solves; lane D (the bound) targets the last decade of the gap ladder. The October snapshot is the first row of PROGRESS.md.
