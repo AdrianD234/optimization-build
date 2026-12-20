@@ -228,20 +228,25 @@ def rc_fixings(model: Model, cutoff: float) -> list[Split]:
     return out
 
 
-def ramp_up(model: Model, n_leaves: int, cutoff: float = np.inf, sb_candidates: int = 0,
+def ramp_up(model: Model, n_leaves: int, cutoff: float | Callable[[], float] = np.inf, sb_candidates: int = 0,
             pool=None, width: int = 1, pruned_bounds: list[float] | None = None,
-            deadline: float = np.inf, root_splits: list[Split] | None = None) -> tuple[list[Node], int]:
+            deadline: float = np.inf, root_splits: list[Split] | None = None,
+            root: Node | None = None) -> tuple[list[Node], int]:
     """Best-first LP tree until `n_leaves` open leaves remain. Returns (leaves sorted by bound, nodes pruned).
     With strong branching on a pool, the `width` best open nodes are expanded together so the pool stays busy.
     pruned_bounds (E37): if given, the LP bounds of the pruned nodes are appended to it, so the caller can report the
     real global bound (a node pruned at a coarse target gap can sit up to that gap below the incumbent).
     deadline (E37): stop expanding at this wall-clock time; the open nodes become the leaves.
-    root_splits (E40): decisions every node starts from (e.g. reduced-cost fixings)."""
+    root_splits (E40): decisions every node starts from (e.g. reduced-cost fixings).
+    cutoff (E68): a number, or a function returning the current one. A function lets the tree prune against a
+    schedule that other workers keep improving while the ramp-up runs; it must never increase.
+    root (E70): the root node if the caller has already solved it (it must include root_splits)."""
+    cut = cutoff if callable(cutoff) else (lambda: cutoff)
     if pool is not None and sb_candidates >= 1 and width > 1:  # E37: k = 1 (plain branching) batches on the pool too
-        return _ramp_up_batched(model, n_leaves, cutoff, sb_candidates, pool, width, pruned_bounds, deadline,
-                                root_splits)
+        return _ramp_up_batched(model, n_leaves, cut, sb_candidates, pool, width, pruned_bounds, deadline,
+                                root_splits, root)
     pb = pruned_bounds if pruned_bounds is not None else []
-    root = _lp_node(model, list(root_splits or []))
+    root = root if root is not None else _lp_node(model, list(root_splits or []))
     if root is None:
         return [], 0
     heap = [root]
@@ -249,15 +254,15 @@ def ramp_up(model: Model, n_leaves: int, cutoff: float = np.inf, sb_candidates: 
     pruned = 0
     while heap and len(heap) + len(done) < n_leaves and time.time() < deadline:
         node = heapq.heappop(heap)
-        if node.bound >= cutoff:
+        if node.bound >= cut():
             pruned += 1
             pb.append(node.bound)
             continue
         if not node.frac:  # LP integral: nothing to split on; keep as a leaf
             done.append(node)
             continue
-        for child in _branch(model, node, sb_candidates, pool, cutoff):
-            if child is None or child.bound >= cutoff:
+        for child in _branch(model, node, sb_candidates, pool, cut()):
+            if child is None or child.bound >= cut():
                 pruned += 1
                 if child is not None:
                     pb.append(child.bound)
@@ -267,11 +272,11 @@ def ramp_up(model: Model, n_leaves: int, cutoff: float = np.inf, sb_candidates: 
     return leaves, pruned
 
 
-def _ramp_up_batched(model: Model, n_leaves: int, cutoff: float, k: int, pool, width: int,
+def _ramp_up_batched(model: Model, n_leaves: int, cut: Callable[[], float], k: int, pool, width: int,
                      pruned_bounds: list[float] | None = None, deadline: float = np.inf,
-                     root_splits: list[Split] | None = None) -> tuple[list[Node], int]:
+                     root_splits: list[Split] | None = None, root: Node | None = None) -> tuple[list[Node], int]:
     pb = pruned_bounds if pruned_bounds is not None else []
-    root = _lp_node(model, list(root_splits or []))
+    root = root if root is not None else _lp_node(model, list(root_splits or []))
     if root is None:
         return [], 0
     heap = [root]
@@ -281,7 +286,7 @@ def _ramp_up_batched(model: Model, n_leaves: int, cutoff: float, k: int, pool, w
         batch: list[Node] = []
         while heap and len(batch) < width and len(heap) + len(done) + 2 * len(batch) < n_leaves:
             node = heapq.heappop(heap)
-            if node.bound >= cutoff:
+            if node.bound >= cut():
                 pruned += 1
                 pb.append(node.bound)
             elif not node.frac:
@@ -290,8 +295,8 @@ def _ramp_up_batched(model: Model, n_leaves: int, cutoff: float, k: int, pool, w
                 batch.append(node)
         futs = [[pool.submit(_sb_task, n.splits, p, s) for _, p, s in n.frac[:k]] for n in batch]
         for node, fl in zip(batch, futs):
-            for child in _sb_pick(node, [f.result() for f in fl], cutoff):
-                if child is None or child.bound >= cutoff:
+            for child in _sb_pick(node, [f.result() for f in fl], cut()):
+                if child is None or child.bound >= cut():
                     pruned += 1
                     if child is not None:
                         pb.append(child.bound)
@@ -318,7 +323,8 @@ def _lower_priority() -> None:
 
 
 def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_path=None, rel_gap=1e-9, live=None,
-          steal=None, proof_options=None, low_priority=False, primal_options=None, priority=None):
+          steal=None, proof_options=None, low_priority=False, primal_options=None, priority=None, gbound=None,
+          ring=None):
     if low_priority:
         _lower_priority()
     model = last_year_model(I.load(name), L, encoding, balance)
@@ -326,7 +332,7 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
         model.aux["priority"] = set(priority)
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
               cuts_loaded=False, rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
-              primal_options=primal_options or {})
+              primal_options=primal_options or {}, gbound=gbound, ring=ring)
 
 
 def _load_cuts() -> None:
@@ -448,7 +454,8 @@ def _lp_starts(model: Model) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big: bool = False,
-              patience: float | None = None, alns: bool = False, rins: bool = False, max_size: int = 45) -> dict:
+              patience: float | None = None, alns: bool = False, rins: bool = False, max_size: int = 45,
+              merge: bool = False, sub_gap: float = 0.0, cross: bool = False) -> dict:
     """Large-neighbourhood search around the shared incumbent: free a time window or a random set of projects, fix the
     rest, solve the sub-MIP exactly with the incumbent as cutoff. Neighbourhood sizes adapt to sub-MIP outcomes.
     big (E13): add a big-project neighbourhood. Free 1-3 of the largest projects (top 10% by spend) plus a random
@@ -458,6 +465,22 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
     rins (E39): add an LP-disagreement neighbourhood. Free the projects whose incumbent start is at least a year from
     the root LP's mean start, or that the LP splits, sampled down to the current size and topped up at random. A poor
     early incumbent (a cold start) is wrong mostly where it disagrees with the LP.
+    merge (E69): a sub-MIP that improves the schedule it started from often finishes after another worker has already
+    moved the shared incumbent, and its schedule is then usually worse than the new one and is thrown away (78% of
+    the improving sub-MIPs in the stored cold preset runs). With merge, such a late win is first replayed on top of
+    the current incumbent: the projects this sub-MIP moved take their new starts, everything else keeps the
+    incumbent's. The merged schedule is scored exactly and offered if it beats both. The counts are returned either way.
+    cross (E71): add a crossover neighbourhood. Every improving sub-MIP result, kept or not, goes into a small ring
+    shared by the workers. The crossover frees the projects on which the incumbent and the ring's schedules disagree
+    and lets each move only inside the span of starts those schedules give it; everything else stays put. On one
+    thread, one such solve over 12 improvements of the same schedule gained 1.8-2.3 times the best of them, and 4-5
+    times the gain per second of an ordinary neighbourhood; replaying the improvements on top of each other gained
+    only 1.2 times (their cash use clashes).
+    sub_gap (E70): stop each sub-MIP once its own gap is below this share of what the incumbent still has to gain for
+    the certificate (its gap to the master's live bound, less the target gap; 5% is assumed until a bound exists).
+    0 solves every sub-MIP to optimality, as before. On one thread a sub-MIP makes most of its gain in the first
+    10-20% of its time: stopping at a 1e-3 gap from a schedule 1% off gave 2.4-3.3 times the improvement per second.
+    Close to the certificate the rule turns exact again, where small gains are all that is left.
     alns (E20): pick neighbourhood kinds by adaptive weights (a win scores 10, an exhausted neighbourhood 1, a timeout
     0; weights move 20% toward the latest score, floor 0.2) instead of uniformly. Per-kind stats are returned either way."""
     _load_cuts()
@@ -467,11 +490,15 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
     deadline = time.time() + seconds
     size = min(25, max_size)
     found, tries, wins = [], 0, 0
+    late = merged = lost = 0  # E69: wins that finish after the shared incumbent moved; merged in; thrown away
     big_ids = np.argsort([-float(sp.sum()) for sp in inst.spend])[:max(5, inst.n // 10)]
     opt_sets = [set(int(x) for x in o) for o in model.options]
     base_kinds = 4 if inst.penalised else 3
     n_kinds = base_kinds + (1 if big else 0) + (1 if rins else 0)
     rins_kind = n_kinds - 1 if rins else -1
+    ring = _W.get("ring") if cross else None  # E71: (schedules, pushes so far), shared by the workers
+    cross_kind = n_kinds if ring is not None else -1
+    n_kinds += ring is not None
     weights = np.ones(n_kinds)
     k_tries, k_wins, k_secs = np.zeros(n_kinds, int), np.zeros(n_kinds, int), np.zeros(n_kinds)
     last_val, last_t = _W["best_val"].value, time.time()
@@ -488,7 +515,18 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             cur_val = _W["best_val"].value
         kind = int(rng.choice(n_kinds, p=weights / weights.sum())) if alns else int(rng.integers(n_kinds))
         limit = sub_limit
-        if kind == rins_kind:  # E39: projects where the incumbent and the root LP disagree
+        span = None
+        if kind == cross_kind:  # E71: the span of the incumbent and the recent improving schedules
+            with _W["lock"]:
+                m = min(int(ring[1].value), len(ring[0]) // inst.n)
+                recent = np.array(ring[0][:m * inst.n], dtype=np.int64).reshape(m, inst.n)
+                newest = (int(ring[1].value) - 1) % max(1, len(ring[0]) // inst.n)
+            span = crossover_span(cur, recent[[(newest - i) % m for i in range(m)]] if m else recent)
+            if span is None:  # nothing to combine yet: a random subset instead (scored under its own kind)
+                kind = 1
+        if span is not None:
+            free = span[1] > span[0]
+        elif kind == rins_kind:  # E39: projects where the incumbent and the root LP disagree
             mean, frac = _lp_starts(model)
             cand = np.nonzero((np.abs(cur - mean) >= 1.0) | frac)[0]
             free = np.zeros(inst.n, dtype=bool)
@@ -523,13 +561,22 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             a = int(rng.integers(0, int(cur.max()) + 1))
             ends = cur + inst.last_nz
             free = (cur <= a + 2) & (ends >= a)
-        if kind not in (base_kinds, rins_kind) and (free.sum() < 5 or free.sum() > size + 15):  # window kinds
+        if kind not in (base_kinds, rins_kind, cross_kind) and (free.sum() < 5 or free.sum() > size + 15):  # windows
             idx = np.nonzero(free)[0] if free.sum() > size + 15 else np.arange(inst.n)
             free = np.zeros(inst.n, dtype=bool)
             free[rng.choice(idx, size=min(size, len(idx)), replace=False)] = True
         # projects whose incumbent start is not an option of this last year's model must be free, or fixing fails
         free = free | np.array([int(cur[q]) not in opt_sets[q] for q in range(inst.n)])
-        h = _highs(model, _fix_others(cur, free), False, min(limit, max(0.1, deadline - time.time())), int(seed + tries))
+        stop_gap = 1e-9
+        if sub_gap > 0:  # E70: a share of what is left to close
+            gb = _W["gbound"].value if _W.get("gbound") is not None else -np.inf
+            left = (cur_val - gb) / abs(cur_val) if np.isfinite(gb) and cur_val != 0 else 0.05
+            stop_gap = max(1e-9, sub_gap * (left - _W["rel_gap"]))
+        splits = _fix_others(cur, free)
+        if span is not None:  # the freed projects stay inside the span (a misfit project has no window: fully free)
+            for q in np.nonzero(span[1] > span[0])[0]:
+                splits += [(int(q), int(span[1][q]), 0), (int(q), int(span[0][q]) - 1, 1)]
+        h = _highs(model, splits, False, min(limit, max(0.1, deadline - time.time())), int(seed + tries), stop_gap)
         tries += 1
         if h is None:
             continue
@@ -549,6 +596,23 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             st = model.starts_from_solution(np.asarray(sol.col_value))
             obj = objective(inst, st)
             if obj < cur_val - 1e-9 * abs(cur_val):
+                if ring is not None:  # E71: remember it for the crossover, whether or not it becomes the incumbent
+                    with _W["lock"]:
+                        slot = int(ring[1].value) % (len(ring[0]) // inst.n)
+                        ring[0][slot * inst.n:(slot + 1) * inst.n] = [int(x) for x in st]
+                        ring[1].value += 1
+                with _W["lock"]:
+                    now_val = _W["best_val"].value
+                    now = np.array(_W["best_starts"][:], dtype=np.int64) if now_val < cur_val else None
+                if now is not None:  # E69: the shared incumbent moved while this sub-MIP ran
+                    late += 1
+                    if merge:
+                        both = replay_moves(cur, st, now)
+                        both_val = objective(inst, both)  # exact; inf when the two sets of moves do not fit together
+                        if both_val < min(obj, now_val):
+                            st, obj = both, both_val
+                            merged += 1
+                    lost += obj >= now_val
                 _offer(st, obj)
                 found.append((time.time() - t0, obj))
                 wins += 1
@@ -558,9 +622,34 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
         k_secs[kind] += time.time() - ts
         score = 10.0 if won else (1.0 if status == "Optimal" else 0.0)
         weights[kind] = max(0.2, 0.8 * weights[kind] + 0.2 * score)
-        size = min(max_size, size + 2) if status == "Optimal" else max(12, size - 3)
-    return {"tries": tries, "wins": wins, "found": found,
+        if kind != cross_kind:  # the crossover's size is set by the ring, not by `size`
+            size = min(max_size, size + 2) if status == "Optimal" else max(12, size - 3)
+    return {"tries": tries, "wins": wins, "found": found, "late": (int(late), int(merged), int(lost)),
             "kinds": [(int(a), int(b), float(c)) for a, b, c in zip(k_tries, k_wins, k_secs)]}
+
+
+def crossover_span(cur: np.ndarray, recent: np.ndarray, max_free: int = 120) -> tuple[np.ndarray, np.ndarray] | None:
+    """E71: per project, the earliest and latest start over the incumbent `cur` and the schedules in `recent` (newest
+    first). Schedules are added while at most `max_free` projects end up with more than one start; None if no
+    schedule differs from the incumbent."""
+    lo, hi = cur.copy(), cur.copy()
+    used = 0
+    for st in recent:
+        lo2, hi2 = np.minimum(lo, st), np.maximum(hi, st)
+        if int((hi2 > lo2).sum()) > max_free:
+            break
+        used += bool((st != cur).any())
+        lo, hi = lo2, hi2
+    return (lo, hi) if used else None
+
+
+def replay_moves(base: np.ndarray, improved: np.ndarray, current: np.ndarray) -> np.ndarray:
+    """E69: `current` with the moves that turned `base` into `improved` applied on top (projects the improvement left
+    alone keep their start in `current`). The caller scores the result: the two sets of moves may not fit together."""
+    out = np.array(current, dtype=np.int64)
+    moved = np.asarray(improved) != np.asarray(base)
+    out[moved] = np.asarray(improved)[moved]
+    return out
 
 
 def _vec_solution(model: Model, starts: np.ndarray) -> highspy.HighsSolution:
@@ -607,7 +696,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    low_priority: bool = False, cancel=None, rc_fix: bool = False, lns_rins: bool = False,
                    primal_options: dict | None = None, lns_wait_incumbent: bool = False,
                    lns_max_size: int = 45, root_extend: bool = False, mega_first: int = 0,
-                   layer_cuts: int = 0) -> ParallelResult:
+                   layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
+                   lns_sub_gap: float = 0.0, lns_cross: int = 0) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -653,6 +743,14 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         longer slice instead of re-split: its children would only restart the same root work.
     lns_max_size (E39): the cap on the number of projects an LNS neighbourhood frees (sizes adapt between 12 and it).
     lns_wait_incumbent (E39): without an incumbent, the LNS workers join the tree until the first schedule appears.
+    lns_cross (E71): LNS adds a crossover neighbourhood over the last `lns_cross` improving schedules (see _lns_task;
+        0 = off).
+    lns_sub_gap (E70): LNS sub-MIPs stop at this share of the remaining gap instead of at optimality (see _lns_task).
+    lns_merge (E69): LNS replays a late win on top of the current incumbent instead of discarding it (see _lns_task).
+    cold_seed (E68): without an incumbent, build one in milliseconds (heuristics.construct.quick_seed, no LP) while
+        the pool spawns. LNS then starts at once, whatever lns_after_rampup says, and the ramp-up prunes against the
+        live incumbent, so it ends as soon as the schedule is within rel_gap of every open node. The stored cold
+        preset runs all had a sufficient bound when their ramp-up ended and then waited for the schedule.
     lns_rins (E39): LNS also uses the LP-disagreement neighbourhood (see _lns_task).
     lns_alns (E20): adaptive neighbourhood selection in LNS (see _lns_task). The log totals tries/wins/seconds per kind.
     layer_cuts (E55): rounds of MIR cuts on the shortfall rows at the root (layers.mir_loop), shipped to the workers.
@@ -690,9 +788,14 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     stop = ctx.Value("b", 0, lock=False)
     live = ctx.Array("d", [-np.inf] * workers, lock=False)  # E1: live dual bound per worker slot
     steal = ctx.Array("b", [0] * workers, lock=False)  # E27: per-slot request to hand a running leaf back
+    gbound = ctx.Value("d", -np.inf, lock=False)  # E70: this last year's live dual bound, for the LNS workers
+    ring = None  # E71: the last lns_cross improving LNS schedules, and how many were pushed in all
+    if lns_cross > 0 and lns_workers > 0:
+        ring = (ctx.Array("q", lns_cross * inst.n, lock=False), ctx.Value("q", 0, lock=False))
     free_slots = list(range(workers))
     census: list[tuple[float, float, int, str, int]] = []
     lns_kinds: list[list] = []  # (final bound, seconds, nodes, status, split count)
+    late_wins = np.zeros(4, dtype=np.int64)  # E69: LNS wins, late wins, merged, thrown away
     trace: list[tuple[float, float]] = []
     if incumbent is not None:
         v = objective(inst, incumbent)
@@ -717,7 +820,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                                initargs=(best_val, best_starts, lock, stop, name, L, encoding, balance,
                                          str(cuts_path) if (cut_rounds or layer_cuts) else None, rel_gap, live,
                                          steal,
-                                         proof_options, low_priority, primal_options, priority))
+                                         proof_options, low_priority, primal_options, priority, gbound,
+                                         ring))
     try:
         warm = [pool.submit(_noop) for _ in range(workers)]  # start spawning now; the master works meanwhile
         if quick_seconds > 0:
@@ -739,7 +843,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         def start_lns() -> list:  # E37: LNS stops at the solve's time limit too
             secs = max(0.0, min(lns_seconds, time_limit - (time.time() - t0)))
             return [pool.submit(_lns_task, secs, 1000 + i + 7919 * seed, t0, 3.0, lns_big, lns_patience, lns_alns,
-                                lns_rins, lns_max_size) for i in range(lns_workers)]
+                                lns_rins, lns_max_size, lns_merge, lns_sub_gap, lns_cross > 0)
+                    for i in range(lns_workers)]
         if lns_first > 0 and best_val.value < np.inf:  # E24: every worker on LNS first, then the ramp-up
             burst = [pool.submit(_lns_task, lns_first, 5000 + i + 7919 * seed, t0, 3.0, lns_big, None, lns_alns)
                      for i in range(workers)]
@@ -750,9 +855,26 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 wins += r["wins"]
             log.append(f"lns burst: {workers} workers x {lns_first:.0f}s, {wins} improvements, "
                        f"{time.time() - t0:.1f}s")
+        seeded = False
+        if cold_seed and best_val.value == np.inf:  # E68: a schedule before the pool is up
+            from .heuristics.construct import quick_seed
+            ts = time.time()
+            st = quick_seed(inst, L)
+            v = objective(inst, st) if st is not None else np.inf
+            if v < np.inf:
+                with lock:
+                    if v < best_val.value:
+                        best_val.value = v
+                        best_starts[:] = [int(x) for x in st]
+                trace.append((time.time() - t0, v))
+                sink(trace[-1][0], v, [int(x) for x in st])
+                seeded = lns_workers > 0
+                log.append(f"seed schedule: objective {v:.6f}, built in {time.time() - ts:.2f}s, at "
+                           f"{time.time() - t0:.1f}s")
+        lns_late = lns_after_rampup and not seeded
         # E39: with no incumbent yet, LNS has nothing to work on: give its workers to the tree until one exists
-        lns_pending = lns_wait_incumbent and not lns_after_rampup and best_val.value == np.inf and lns_workers > 0
-        lns = [] if (lns_after_rampup or lns_pending) else start_lns()
+        lns_pending = lns_wait_incumbent and not lns_late and best_val.value == np.inf and lns_workers > 0
+        lns = [] if (lns_late or lns_pending) else start_lns()
         shipped: list = []
         if cut_rounds:
             from .cuts import cut_row, root_loop
@@ -768,7 +890,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         if cut_rounds or layer_cuts:  # infinite bounds as +-1e300 (JSON has no inf); HiGHS reads them as infinite
             cuts_path.write_text(json.dumps([[max(lo, -1e300), min(hi, 1e300), cols, vals]
                                              for lo, hi, cols, vals in shipped]), encoding="utf-8")
-        free = workers if (lns_after_rampup or lns_pending) else workers - lns_workers
+        free = workers if (lns_late or lns_pending) else workers - lns_workers
         sb_pool = pool if free >= 2 else None  # never queue behind LNS tasks that run for minutes
         if sb_candidates < 0:  # E23 auto: 16 candidates when the root LP smears many projects (CFADS), else 4
             root = _lp_node(model, [])
@@ -786,12 +908,22 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 closed.append(cut)  # every schedule the fixings exclude costs at least this
                 log.append(f"reduced-cost fixing: {len(root_splits)} start-window bounds at the target cutoff, "
                            f"{time.time() - t0:.1f}s")
-        leaves, pruned = ramp_up(model, n_leaves, tol(), sb_candidates, sb_pool, width, pruned_bounds,
-                                 deadline=t0 + time_limit, root_splits=root_splits)
+        root = None
+        if seeded and lns_sub_gap > 0:  # E70: LNS runs through the ramp-up: tell it the root bound now
+            root = _lp_node(model, list(root_splits))
+            if root is not None:
+                gbound.value = root.bound
+        leaves, pruned = ramp_up(model, n_leaves, tol if seeded else tol(), sb_candidates, sb_pool, width,
+                                 pruned_bounds, deadline=t0 + time_limit, root_splits=root_splits, root=root)
         if pruned_bounds:
             closed.append(min(pruned_bounds))
         log.append(f"ramp-up: {len(leaves)} leaves, {pruned} pruned, {time.time() - t0:.1f}s")
-        if lns_after_rampup:
+        if leaves:  # E70: the bound the LNS workers measure the remaining gap against (the main loop keeps it live)
+            gbound.value = min(closed + [leaves[0].bound])
+        if seeded and best_val.value < trace[-1][1]:  # LNS improved the seed while the ramp-up ran
+            trace.append((time.time() - t0, best_val.value))
+            sink(trace[-1][0], best_val.value, best_starts[:])
+        if lns_late:
             lns = start_lns()
         wait(warm)
         seq = 0
@@ -823,6 +955,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 trace.extend(f.result()["found"])
                 log.append(f"lns: {f.result()['tries']} sub-MIPs, {f.result()['wins']} improvements")
                 lns_kinds.append(f.result().get("kinds", []))
+                late_wins += (f.result()["wins"], *f.result().get("late", (0, 0, 0)))
             while heap and len(running) < workers - len(lns):
                 b, k, splits, sl = heapq.heappop(heap)
                 if b >= tol():
@@ -902,6 +1035,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                             + [best_val.value])
             if bound_now > last_bound + 1e-12 * abs(bound_now):
                 last_bound = bound_now
+                gbound.value = bound_now
                 bound_trace.append((time.time() - t0, bound_now))
                 sink_bound(bound_trace[-1][0], bound_now, L)
             for fut in done:
@@ -970,6 +1104,10 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             trace.extend(r["found"])
             log.append(f"lns: {r['tries']} sub-MIPs, {r['wins']} improvements")
             lns_kinds.append(r.get("kinds", []))
+            late_wins += (r["wins"], *r.get("late", (0, 0, 0)))
+        if late_wins[0]:  # E69: how many improving sub-MIPs finished behind a moved incumbent
+            log.append(f"lns late wins: {late_wins[1]} of {late_wins[0]} improvements finished after the incumbent "
+                       f"moved; {late_wins[2]} merged into it, {late_wins[3]} thrown away")
         if lns_kinds and any(lns_kinds):  # E20: which neighbourhood kinds won
             tot = np.sum([np.array(k, dtype=float) for k in lns_kinds if k], axis=0)
             log.append("lns kinds (tries/wins/s): " + "; ".join(

@@ -181,7 +181,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           low_priority_proofs: bool = True, lp_screen: bool = False, preset: str | None = None,
           repair_warm: bool = True, rc_fix: bool = False, lns_rins: bool = False,
           primal_options: dict | None = None, lns_wait_incumbent: bool = False, lns_max_size: int = 45,
-          root_extend: bool = False, best_first: bool = False, warm_triage: bool = False,
+          root_extend: bool = False, best_first: bool = False, warm_triage: bool = False, cold_seed: bool = False,
+          lns_merge: bool = False, lns_sub_gap: float = 0.0, lns_cross: int = 0,
           mega_first: int = 0, layer_cuts: int = 0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
@@ -209,6 +210,11 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     mega_first (E49): branch on the k largest projects first (parallel.solve_parallel); 0 = off.
     lns_max_size (E39): cap on the projects one LNS neighbourhood frees (45 before E39).
     lns_wait_incumbent (E39): on a cold start the LNS workers join the tree until the first schedule appears.
+    lns_cross (E71): LNS adds a crossover neighbourhood over the last `lns_cross` improving schedules (0 = off).
+    lns_sub_gap (E70): LNS sub-MIPs stop at this share of the remaining gap instead of at optimality.
+    lns_merge (E69): LNS merges a late win into the current incumbent instead of discarding it (see _lns_task).
+    cold_seed (E68): on a cold start, build a schedule in milliseconds, start LNS on it at once and let the ramp-up
+    prune against the live incumbent (see solve_parallel).
     primal_options (E39): HiGHS options for the leaves that search without the incumbent cutoff.
     preset (E37): a named option set from PRESETS ("1pct", "0.5pct") that stops at a certified gap. Arguments left at
     this function's defaults take the preset's values; any other value passed explicitly wins over the preset."""
@@ -352,7 +358,9 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            lns_first=lns_first, steal_after=steal_after, race_after=race_after,
                            proof_options=proof_options, rc_fix=rc_fix, mega_first=mega_first, layer_cuts=layer_cuts, lns_rins=lns_rins,
                            primal_options=primal_options, lns_wait_incumbent=lns_wait_incumbent,
-                           lns_max_size=lns_max_size, root_extend=root_extend)
+                           lns_max_size=lns_max_size, root_extend=root_extend, cold_seed=cold_seed,
+                           lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
+                           lns_cross=lns_cross)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven
