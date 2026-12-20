@@ -18,7 +18,7 @@ workers (sub-MIPs run 1.5-2x slower with 20 busy processes), and process start-u
 copy of capopt.parallel._lns_task's and must be kept in step with it.
 
 `run` writes private/cpo/results/lns_sim/<name>/<scenario>__<policy>__seed<k>.json; `table` prints medians over seeds
-of the virtual seconds to the target gap against that bound, per policy, with the shifted geometric mean.
+of the virtual seconds until the schedule is within 2%, 1% and 0.5% of the reference, per policy.
 """
 from __future__ import annotations
 
@@ -200,7 +200,10 @@ def _one(job: tuple) -> str:
     if not f.exists():
         from capopt.parallel import _lower_priority
         _lower_priority()  # the machine is shared: CPU time is what is measured, so being preempted costs nothing
-        rec = simulate(sc, policy, seed, **kw)
+        try:
+            rec = simulate(sc, policy, seed, **kw)
+        except MemoryError:  # the shared machine ran out of commit memory: leave this race for a rerun
+            return f"{f.stem}: out of memory, skipped"
         f.write_text(json.dumps(dict(rec, label=f.stem), indent=1), encoding="utf-8")
     return f.stem
 
@@ -212,6 +215,8 @@ def run(name: str) -> None:
     jobs = [(name, sc, pn, pol, int(s), kw) for s in _arg("--seeds", "0").split(",")
             for sc in _arg("--scenarios", "s2000_P50").split(",") for pn, pol in policies.items()]
     n = int(_arg("--jobs", "1"))
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(var, "1")  # as in solve_parallel: numpy otherwise reserves memory for every core
     if n > 1:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(n) as ex:
@@ -222,7 +227,7 @@ def run(name: str) -> None:
             print(_one(job), flush=True)
 
 
-def table(name: str, base: str = "base") -> str:
+def table(name: str, base: str = "base", within: tuple[str, ...] = ("0.02", "0.01", "0.005")) -> str:
     recs = [json.loads(f.read_text(encoding="utf-8")) for f in sorted((CPO / "results" / "lns_sim" / name).glob("*.json"))]
     by: dict[str, dict[str, list[dict]]] = {}
     for r in recs:
@@ -230,31 +235,36 @@ def table(name: str, base: str = "base") -> str:
     pols = sorted(by, key=lambda p: (p != base, p))
     scs = sorted({r["scenario"] for r in recs})
     cap = max(r["horizon"] for r in recs)
+    out = [f"Virtual seconds until the schedule is within a distance of the reference ({recs[0]['workers']} workers, "
+           f"start: {recs[0]['start']}, median over seeds; > = some seed did not get there in {cap:.0f} s)"]
+    for q in within:
 
-    def med(p: str, sc: str) -> float | None:
-        rs = by[p].get(sc)
-        return None if not rs else statistics.median(cap if r["seconds_to_target"] is None else r["seconds_to_target"]
-                                                     for r in rs)
+        def med(p: str, sc: str) -> float | None:
+            rs = by[p].get(sc)
+            return None if not rs else statistics.median(cap if r["reach"][q] is None else r["reach"][q] for r in rs)
 
-    out = [f"Virtual seconds to the target gap against the ramp-up bound ({recs[0]['workers']} workers, median over seeds; "
-           f"> = not reached in {cap:.0f} s)", "", "| Scenario | " + " | ".join(pols) + " |", "|" + "---|" * (len(pols) + 1)]
-    for sc in scs:
-        cells = []
+        out += ["", f"**Within {float(q):.1%}**", "", "| Scenario | " + " | ".join(pols) + " |",
+                "|" + "---|" * (len(pols) + 1)]
+        for sc in scs:
+            cells = []
+            for p in pols:
+                m = med(p, sc)
+                miss = any(r["reach"][q] is None for r in by[p].get(sc, []))
+                cells.append("-" if m is None else (">" if miss else "") + f"{m:.1f}")
+            out.append(f"| {sc} | " + " | ".join(cells) + " |")
+        geo = []
         for p in pols:
-            m = med(p, sc)
-            miss = any(r["seconds_to_target"] is None for r in by[p].get(sc, []))
-            cells.append("-" if m is None else (">" if miss else "") + f"{m:.1f}")
-        out.append(f"| {sc} | " + " | ".join(cells) + " |")
-    geo = []
-    for p in pols:
-        common = [sc for sc in scs if med(p, sc) is not None and med(base, sc) is not None]
-        g = math.exp(sum(math.log(med(p, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
-        g0 = math.exp(sum(math.log(med(base, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
-        geo.append(f"{g:.1f} ({g / g0 - 1:+.0%})")
-    out.append("| **shifted geo. mean** (against base) | " + " | ".join(geo) + " |")
-    for key, title in (("wins", "improving sub-MIPs"), ("lost", "of them thrown away"), ("tries", "sub-MIPs")):
+            common = [sc for sc in scs if med(p, sc) is not None and med(base, sc) is not None]
+            g = math.exp(sum(math.log(med(p, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
+            g0 = math.exp(sum(math.log(med(base, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
+            geo.append(f"{g:.1f} ({g / g0 - 1:+.0%})")
+        out.append("| **shifted geo. mean** (against base) | " + " | ".join(geo) + " |")
+    out += ["", "| Mean per run | " + " | ".join(pols) + " |", "|" + "---|" * (len(pols) + 1)]
+    for key, title in (("tries", "sub-MIPs"), ("wins", "improving"), ("lost", "improving but thrown away")):
         row = [f"{statistics.mean(r['stats'][key] for rs in by[p].values() for r in rs):.0f}" for p in pols]
-        out.append(f"| {title} (mean per run) | " + " | ".join(row) + " |")
+        out.append(f"| {title} | " + " | ".join(row) + " |")
+    row = [f"{statistics.mean(r['final_gap_to_reference'] for rs in by[p].values() for r in rs):.2%}" for p in pols]
+    out.append("| distance from the reference at the end | " + " | ".join(row) + " |")
     return "\n".join(out)
 
 
