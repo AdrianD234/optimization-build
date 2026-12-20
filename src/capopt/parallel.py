@@ -697,7 +697,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    primal_options: dict | None = None, lns_wait_incumbent: bool = False,
                    lns_max_size: int = 45, root_extend: bool = False, mega_first: int = 0,
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
-                   lns_sub_gap: float = 0.0, lns_cross: int = 0) -> ParallelResult:
+                   lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -743,6 +743,10 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         longer slice instead of re-split: its children would only restart the same root work.
     lns_max_size (E39): the cap on the number of projects an LNS neighbourhood frees (sizes adapt between 12 and it).
     lns_wait_incumbent (E39): without an incumbent, the LNS workers join the tree until the first schedule appears.
+    lazy_rampup (E72): with cold_seed, hold the ramp-up back while the schedule is further than lazy_rampup x rel_gap
+        from the root LP bound; until then the tree's workers run LNS too, in one-second turns. If the root bound alone
+        certifies the schedule the tree is never built. The hold also ends when the schedule has not improved for 5 s.
+        0 = start the ramp-up at once.
     lns_cross (E71): LNS adds a crossover neighbourhood over the last `lns_cross` improving schedules (see _lns_task;
         0 = off).
     lns_sub_gap (E70): LNS sub-MIPs stop at this share of the remaining gap instead of at optimality (see _lns_task).
@@ -909,10 +913,39 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 log.append(f"reduced-cost fixing: {len(root_splits)} start-window bounds at the target cutoff, "
                            f"{time.time() - t0:.1f}s")
         root = None
-        if seeded and lns_sub_gap > 0:  # E70: LNS runs through the ramp-up: tell it the root bound now
-            root = _lp_node(model, list(root_splits))
+        if seeded and (lns_sub_gap > 0 or lazy_rampup > 0):  # E70: LNS runs through the ramp-up: tell it the root
+            root = _lp_node(model, list(root_splits))          # bound now
             if root is not None:
                 gbound.value = root.bound
+        if seeded and lazy_rampup > 0 and root is not None:  # E72: no tree until its bound is about to matter
+            turns: list = []
+            n_turns = wins = 0
+            seen, seen_t = best_val.value, time.time()
+            while time.time() - t0 < time_limit and not (cancel is not None and cancel.is_set()):
+                b = best_val.value
+                if b < seen:
+                    seen, seen_t = b, time.time()
+                    trace.append((time.time() - t0, b))
+                    sink(trace[-1][0], b, best_starts[:])
+                if b - root.bound <= max(1.0, lazy_rampup) * rel_gap * abs(b) or time.time() - seen_t > 5.0:
+                    break
+                for f in [f for f in turns if f.done()]:
+                    turns.remove(f)
+                    wins += f.result()["wins"]
+                    trace.extend(f.result()["found"])
+                while len(turns) < free:
+                    turns.append(pool.submit(_lns_task, 1.0, 9000 + n_turns + 7919 * seed, t0, 3.0, lns_big, None,
+                                             lns_alns, lns_rins, lns_max_size, lns_merge, lns_sub_gap, lns_cross > 0))
+                    n_turns += 1
+                if idle is not None:
+                    idle(b)
+                time.sleep(0.05)
+            for f in turns:
+                wins += f.result()["wins"]
+                trace.extend(f.result()["found"])
+            log.append(f"ramp-up held until {time.time() - t0:.1f}s: {n_turns} one-second LNS turns on the tree's "
+                       f"workers, {wins} improvements; schedule "
+                       f"{(best_val.value - root.bound) / abs(best_val.value):.2%} from the root bound")
         leaves, pruned = ramp_up(model, n_leaves, tol if seeded else tol(), sb_candidates, sb_pool, width,
                                  pruned_bounds, deadline=t0 + time_limit, root_splits=root_splits, root=root)
         if pruned_bounds:

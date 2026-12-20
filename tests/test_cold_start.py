@@ -105,6 +105,22 @@ def test_seeded_cold_preset_is_within_its_gap_and_the_bound_is_valid(tmp_path, p
     assert (r.objective - bf) <= gap * abs(r.objective) + 1e-9
 
 
+@pytest.mark.parametrize("preset,gap", [("1pct", 1e-2), ("0.5pct", 5e-3)])
+@pytest.mark.parametrize("seed", [4, 7, 11])
+def test_lazy_ramp_up_keeps_the_certificate_honest(tmp_path, preset, gap, seed):
+    """E72: the tree is held back while LNS works on the seed; whether the root bound certifies the schedule or the
+    ramp-up runs after the hold, the reported bound is a true bound and the gap is met."""
+    raw = S.tiny(6, 9, 100, seed, True, 0.8, 1.0)
+    path = write_instance(tmp_path, raw)
+    bf, _ = S.brute_force(I.from_dict(raw))
+    r = solver.solve(str(path), workers=3, time_limit=60, preset=preset, n_leaves=4, cold_seed=True, lns_sub_gap=0.2,
+                     lns_cross=4, lazy_rampup=2.0)
+    assert r.proven
+    assert r.dual_bound <= bf + 1e-9 * abs(bf)
+    assert r.objective - r.dual_bound <= gap * abs(r.objective) + 1e-9
+    assert any("ramp-up held" in line for line in r.log) or not any("seed schedule" in line for line in r.log)
+
+
 def test_seeded_cold_solve_to_optimality_matches_brute_force(tmp_path):
     raw = S.tiny(6, 9, 100, 3, True, 0.8, 1.0)
     path = write_instance(tmp_path, raw)
