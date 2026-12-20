@@ -4,6 +4,7 @@
     python benchmarks/experiments/progress.py ladder <campaign> [<campaign> ...]      seconds to each certified gap
     python benchmarks/experiments/progress.py snapshot <label> --date 2026-10-17 [--presets c1,c2] [--proofs c3,c4]
            [--arms p1,p05] [--note "..."]                                             add a scoreboard snapshot
+    python benchmarks/experiments/progress.py screen <campaign> [...] [--base base]   arms of a screen against base
     python benchmarks/experiments/progress.py report                                  rebuild docs/PROGRESS.md + charts
 
 Campaigns are folders under private/cpo/results/ (real data, gitignored). `profile` and `ladder` only read stored
@@ -409,6 +410,59 @@ def report() -> None:
     print(f"{DOC}: {len(snaps)} snapshots, charts: {', '.join(made) or 'none'}")
 
 
+# ---------------------------------------------------------------------------------------------------- screen
+def screen(campaigns: list[str], base: str = "base") -> str:
+    """Arms of a screen campaign against their base arm. Arm names are `<group>_<arm>` (e.g. p05_base, p05_seed): each
+    group is compared with its own `<group>_<base>`. Per scenario: median seconds over seeds, an unproven run counting
+    at its time limit. Per arm: shifted geometric mean over the scenarios it shares with the base, the ratio to the
+    base, the worst scenario ratio and how many scenarios got faster or slower by more than 10%."""
+    runs: dict[str, dict[str, list[tuple[float, bool, bool]]]] = {}
+    for c in campaigns:
+        for _f, rec in _records(c):
+            sc, arm = rec["label"].split("__")[:2]
+            secs = float(rec["seconds"]) if rec.get("proven") else float(rec.get("time_limit") or rec["seconds"])
+            runs.setdefault(arm, {}).setdefault(sc, []).append(
+                (secs, bool(rec.get("proven")), bool((rec.get("load") or {}).get("contended"))))
+    med = {arm: {sc: statistics.median(v[0] for v in rs) for sc, rs in by.items()} for arm, by in runs.items()}
+    out = []
+
+    def split(arm: str) -> tuple[str, str]:
+        return tuple(arm.rsplit("_", 1)) if "_" in arm else ("", arm)
+
+    for group in sorted({split(a)[0] for a in med}):
+        base_arm = f"{group}_{base}" if group else base
+        ref = med.get(base_arm)
+        if ref is None:
+            continue
+        arms = [a for a in med if split(a)[0] == group]
+        arms.sort(key=lambda a: (a != base_arm, a))
+        scs = [sc for sc in SCENARIOS if sc in ref]
+        out += [f"**{group or 'arms'}** (median seconds over seeds; > = not certified within the limit)", "",
+                "| Scenario | " + " | ".join(split(a)[1] for a in arms) + " |", "|" + "---|" * (len(arms) + 1)]
+        for sc in scs:
+            cells = []
+            for a in arms:
+                rs = runs[a].get(sc)
+                cells.append("-" if not rs else ("" if all(r[1] for r in rs) else ">") + f"{med[a][sc]:.1f}"
+                             + ("*" if any(r[2] for r in rs) else ""))
+            out.append(f"| {sc} | " + " | ".join(cells) + " |")
+        geo, ratio, worst, moved = [], [], [], []
+        for a in arms:
+            common = [sc for sc in scs if sc in med[a]]
+            g, g0 = shifted_geomean([med[a][sc] for sc in common]), shifted_geomean([ref[sc] for sc in common])
+            rr = {sc: (med[a][sc] + SHIFT) / (ref[sc] + SHIFT) for sc in common}
+            geo.append(f"{g:.1f}")
+            ratio.append(f"{g / g0 - 1:+.0%}")
+            worst.append(f"{max(rr.values()) - 1:+.0%}")
+            moved.append(f"{sum(v < 0.9 for v in rr.values())} / {sum(v > 1.1 for v in rr.values())}")
+        out += ["| **shifted geo. mean** | " + " | ".join(geo) + " |", "| against base | " + " | ".join(ratio) + " |",
+                "| worst scenario (shifted) | " + " | ".join(worst) + " |",
+                "| faster / slower by over 10% | " + " | ".join(moved) + " |", ""]
+    n = sum(len(rs) for by in runs.values() for rs in by.values())
+    bad = sum(r[2] for by in runs.values() for rs in by.values() for r in rs)
+    return "\n".join(out + [f"{n} runs, {bad} load-contended (marked *)."])
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     names = [a for a in sys.argv[2:] if not a.startswith("--")]
@@ -418,6 +472,8 @@ if __name__ == "__main__":
         print(ladder(names))
     elif cmd == "snapshot":
         snapshot(sys.argv[2])
+    elif cmd == "screen":
+        print(screen(names, _arg("--base", "base")))
     elif cmd == "report":
         report()
     else:
