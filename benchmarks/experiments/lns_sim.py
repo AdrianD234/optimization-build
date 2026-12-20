@@ -1,0 +1,268 @@
+"""Grand plan, lane M: a one-core, virtual-time simulation of the parallel LNS (tier 1: no quiet machine needed).
+
+    python benchmarks/experiments/lns_sim.py run <name> --scenarios s2000_P50,cfadsds_P50 --seeds 0,1
+           --policies '{"base": {}, "sub": {"sub_gap": 0.2}, "cross": {"sub_gap": 0.2, "cross": 8}}'
+           [--workers 12] [--horizon 30] [--target 0.005] [--start seed|<level, e.g. 0.01>] [--jobs 3]
+    python benchmarks/experiments/lns_sim.py table <name> [--base base]
+
+The real solver runs 12 LNS workers around one shared incumbent; what they find depends on who finishes first, so a
+policy can only be timed with all cores on a quiet machine. Here the same sub-MIPs are solved one after another on
+one core and each virtual worker gets its own clock: a sub-MIP that took d CPU-seconds occupies its worker for d
+virtual seconds, and its result is applied to the shared incumbent at its virtual finish time, in finish order.
+The outcome is the incumbent against virtual time, for `workers` workers, from one core at any machine load.
+
+What it is good for: ranking LNS policies (stopping gap, crossover, merge, sizes) on the schedule race. What it leaves
+out: the tree (no incumbents from leaves; the bound is fixed at what the presets' ramp-up reaches, 24 leaves with
+4 strong-branching candidates, computed once per scenario and cached), memory-bandwidth contention between real
+workers (sub-MIPs run 1.5-2x slower with 20 busy processes), and process start-up. The neighbourhood rules are a
+copy of capopt.parallel._lns_task's and must be kept in step with it.
+
+`run` writes private/cpo/results/lns_sim/<name>/<scenario>__<policy>__seed<k>.json; `table` prints medians over seeds
+of the virtual seconds to the target gap against that bound, per policy, with the shifted geometric mean.
+"""
+from __future__ import annotations
+
+import heapq
+import json
+import math
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+CPO = Path(os.environ.get("CAPOPT_CPO", ROOT / "private" / "cpo"))
+SHIFT = 10.0
+
+
+def _arg(flag: str, default: str) -> str:
+    return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else default
+
+
+def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: float = 30.0, target: float = 5e-3,
+             start: str = "seed") -> dict:
+    """One simulated LNS race. policy: sub_gap (share, 0 = exact), cross (ring size, 0 = off), merge (bool),
+    max_size (45), sub_limit (3.0 s), alns (True), big (True)."""
+    from capopt import instance as I
+    from capopt.evaluate import evaluate, objective
+    from capopt.formulation import last_year_model
+    from capopt.heuristics.construct import quick_seed
+    from capopt.parallel import _fix_others, _highs, _vec_solution, crossover_span, ramp_up, replay_moves
+
+    inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+    ref = json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
+    ref = float(ref["evaluator_objective"])
+    L = inst.min_last_year()
+    model = last_year_model(inst, L, "step", "cumulative")
+    cache = CPO / "results" / "lns_sim" / "_bounds" / f"{sc}.json"
+    if cache.exists():
+        bound = json.loads(cache.read_text(encoding="utf-8"))["bound"]
+    else:  # the bound the presets' ramp-up reaches (serial here: a few seconds, once per scenario)
+        bound = ramp_up(last_year_model(inst, L, "step", "cumulative"), 24, np.inf, 4)[0][0].bound
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"bound": bound, "L": L, "leaves": 24, "sb_candidates": 4}), encoding="utf-8")
+    if start == "seed":
+        inc = quick_seed(inst, L)
+    else:  # a stored cold trace's first incumbent within this distance of the reference
+        lines = (CPO / "results" / "final_presets" / f"{sc}__p05__cold__seed0.trace.jsonl").read_text().splitlines()
+        objs = [e for e in map(json.loads, lines) if "obj" in e]
+        inc = np.array(next((e for e in objs if (e["obj"] - ref) / abs(ref) <= float(start)), objs[-1])["starts"])
+    inc_val = objective(inst, inc)
+    sub_gap, ring_size = float(policy.get("sub_gap", 0.0)), int(policy.get("cross", 0))
+    merge, max_size = bool(policy.get("merge", False)), int(policy.get("max_size", 45))
+    sub_limit, alns, big = float(policy.get("sub_limit", 3.0)), bool(policy.get("alns", True)), bool(policy.get("big", True))
+    opt_sets = [set(int(x) for x in o) for o in model.options]
+    big_ids = np.argsort([-float(sp.sum()) for sp in inst.spend])[:max(5, inst.n // 10)]
+    base_kinds = 4 if inst.penalised else 3
+    n_kinds = base_kinds + big + (ring_size > 0)
+    cross_kind = n_kinds - 1 if ring_size > 0 else -1
+    ring: list[np.ndarray] = []  # newest last
+    W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(25, max_size), "weights": np.ones(n_kinds),
+          "pending": None, "tries": 0} for w in range(workers)]
+    trace = [(0.0, inc_val)]
+    stats = {"tries": 0, "wins": 0, "late": 0, "merged": 0, "lost": 0, "cpu": 0.0,
+             "kinds": [[0, 0, 0.0] for _ in range(n_kinds)]}
+    events = [(0.0, w) for w in range(workers)]
+    heapq.heapify(events)
+    done_at = None
+    while events:
+        t, w = heapq.heappop(events)
+        me = W[w]
+        if me["pending"] is not None:  # this worker's sub-MIP finishes now: apply it to the incumbent of this moment
+            st, obj, cur, cur_val, kind, status, secs = me["pending"]
+            me["pending"] = None
+            won = st is not None and obj < cur_val - 1e-9 * abs(cur_val)
+            if won:
+                stats["wins"] += 1
+                if ring_size:
+                    ring.append(st)
+                    del ring[:-ring_size]
+                if inc_val < cur_val:
+                    stats["late"] += 1
+                    if merge:
+                        both = replay_moves(cur, st, inc)
+                        both_val = objective(inst, both)
+                        if both_val < min(obj, inc_val):
+                            st, obj = both, both_val
+                            stats["merged"] += 1
+                    stats["lost"] += obj >= inc_val
+                if obj < inc_val:
+                    inc, inc_val = st, obj
+                    trace.append((t, obj))
+            k = stats["kinds"][kind]
+            k[0] += 1; k[1] += won; k[2] += secs
+            score = 10.0 if won else (1.0 if status == "Optimal" else 0.0)
+            me["weights"][kind] = max(0.2, 0.8 * me["weights"][kind] + 0.2 * score)
+            if kind != cross_kind:
+                me["size"] = min(max_size, me["size"] + 2) if status == "Optimal" else max(12, me["size"] - 3)
+        if done_at is None and inc_val - bound <= target * abs(inc_val):
+            done_at = t
+        if t >= horizon or done_at is not None:
+            continue
+        rng, size, cur, cur_val = me["rng"], me["size"], inc.copy(), inc_val
+        kind = int(rng.choice(n_kinds, p=me["weights"] / me["weights"].sum())) if alns else int(rng.integers(n_kinds))
+        limit, span = sub_limit, None
+        if kind == cross_kind:
+            span = crossover_span(cur, np.array(ring[::-1])) if ring else None
+            if span is None:
+                kind = 1
+        if span is not None:
+            free = span[1] > span[0]
+        elif kind == base_kinds and big:
+            free = np.zeros(inst.n, dtype=bool)
+            free[rng.choice(inst.n, size=min(size, inst.n), replace=False)] = True
+            free[rng.choice(big_ids, size=int(rng.integers(1, 4)), replace=False)] = True
+            limit = 3 * sub_limit
+        elif kind == 3:
+            ev = evaluate(inst, cur)
+            closing = np.asarray(ev["closing_balance_units"][:ev["last_build_year_index"]], dtype=float)
+            excess = np.maximum(0.0, closing - inst.base_frac * np.maximum(0.0, inst.F[:len(closing)]))
+            p = excess + 1e-9 * closing.max(initial=1.0) + 1e-12
+            a = int(rng.choice(len(p), p=p / p.sum())) if len(p) else 0
+            r = int(rng.integers(1, 4))
+            free = (cur <= a + r) & (cur + inst.last_nz >= a - r)
+        elif kind == 0:
+            a = int(rng.integers(0, max(1, int(cur.max()) - 2)))
+            free = (cur >= a) & (cur <= a + int(rng.integers(2, 6)))
+        elif kind == 1:
+            free = np.zeros(inst.n, dtype=bool)
+            free[rng.choice(inst.n, size=min(size, inst.n), replace=False)] = True
+        else:
+            a = int(rng.integers(0, int(cur.max()) + 1))
+            free = (cur <= a + 2) & (cur + inst.last_nz >= a)
+        if kind not in (base_kinds, cross_kind) and (free.sum() < 5 or free.sum() > size + 15):
+            idx = np.nonzero(free)[0] if free.sum() > size + 15 else np.arange(inst.n)
+            free = np.zeros(inst.n, dtype=bool)
+            free[rng.choice(idx, size=min(size, len(idx)), replace=False)] = True
+        free = free | np.array([int(cur[q]) not in opt_sets[q] for q in range(inst.n)])
+        stop_gap = 1e-9
+        if sub_gap > 0:
+            stop_gap = max(1e-9, sub_gap * ((cur_val - bound) / abs(cur_val) - target))
+        splits = _fix_others(cur, free)
+        if span is not None:
+            for q in np.nonzero(span[1] > span[0])[0]:
+                splits += [(int(q), int(span[1][q]), 0), (int(q), int(span[0][q]) - 1, 1)]
+        me["tries"] += 1
+        stats["tries"] += 1
+        c0 = time.process_time()
+        h = _highs(model, splits, False, limit, int(1000 + w + 7919 * seed + me["tries"]), stop_gap)
+        st, obj, status = None, np.inf, "contradiction"
+        if h is not None:
+            h.setOptionValue("objective_bound", model.solver_units(float(cur_val)))
+            h.setSolution(_vec_solution(model, cur))
+            h.run()
+            status = h.modelStatusToString(h.getModelStatus())
+            sol = h.getSolution()
+            if sol.value_valid:
+                st = model.starts_from_solution(np.asarray(sol.col_value))
+                obj = objective(inst, st)
+        secs = time.process_time() - c0
+        stats["cpu"] += secs
+        me["pending"] = (st, obj, cur, cur_val, kind, status, secs)
+        heapq.heappush(events, (t + max(secs, 1e-3), w))
+    rel = lambda v: (v - ref) / abs(ref)  # noqa: E731
+    reach = {str(q): next((round(t, 2) for t, v in trace if rel(v) <= q), None) for q in (0.05, 0.02, 0.01, 0.005, 0.003)}
+    return {"scenario": sc, "seed": seed, "policy": policy, "workers": workers, "horizon": horizon, "target": target,
+            "start": start, "start_gap": rel(trace[0][1]), "bound_gap": (ref - bound) / abs(ref),
+            "seconds_to_target": done_at, "final_gap_to_reference": rel(inc_val),
+            "final_gap_to_bound": (inc_val - bound) / abs(inc_val), "reach": reach, "stats": stats,
+            "trace": [(round(t, 3), rel(v)) for t, v in trace]}
+
+
+def _one(job: tuple) -> str:
+    name, sc, pname, policy, seed, kw = job
+    out = CPO / "results" / "lns_sim" / name
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"{sc}__{pname}__seed{seed}.json"
+    if not f.exists():
+        from capopt.parallel import _lower_priority
+        _lower_priority()  # the machine is shared: CPU time is what is measured, so being preempted costs nothing
+        rec = simulate(sc, policy, seed, **kw)
+        f.write_text(json.dumps(dict(rec, label=f.stem), indent=1), encoding="utf-8")
+    return f.stem
+
+
+def run(name: str) -> None:
+    policies = json.loads(_arg("--policies", '{"base": {}}'))
+    kw = {"workers": int(_arg("--workers", "12")), "horizon": float(_arg("--horizon", "30")),
+          "target": float(_arg("--target", "0.005")), "start": _arg("--start", "seed")}
+    jobs = [(name, sc, pn, pol, int(s), kw) for s in _arg("--seeds", "0").split(",")
+            for sc in _arg("--scenarios", "s2000_P50").split(",") for pn, pol in policies.items()]
+    n = int(_arg("--jobs", "1"))
+    if n > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(n) as ex:
+            for label in ex.map(_one, jobs):
+                print(label, flush=True)
+    else:
+        for job in jobs:
+            print(_one(job), flush=True)
+
+
+def table(name: str, base: str = "base") -> str:
+    recs = [json.loads(f.read_text(encoding="utf-8")) for f in sorted((CPO / "results" / "lns_sim" / name).glob("*.json"))]
+    by: dict[str, dict[str, list[dict]]] = {}
+    for r in recs:
+        by.setdefault(r["label"].split("__")[1], {}).setdefault(r["scenario"], []).append(r)
+    pols = sorted(by, key=lambda p: (p != base, p))
+    scs = sorted({r["scenario"] for r in recs})
+    cap = max(r["horizon"] for r in recs)
+
+    def med(p: str, sc: str) -> float | None:
+        rs = by[p].get(sc)
+        return None if not rs else statistics.median(cap if r["seconds_to_target"] is None else r["seconds_to_target"]
+                                                     for r in rs)
+
+    out = [f"Virtual seconds to the target gap against the ramp-up bound ({recs[0]['workers']} workers, median over seeds; "
+           f"> = not reached in {cap:.0f} s)", "", "| Scenario | " + " | ".join(pols) + " |", "|" + "---|" * (len(pols) + 1)]
+    for sc in scs:
+        cells = []
+        for p in pols:
+            m = med(p, sc)
+            miss = any(r["seconds_to_target"] is None for r in by[p].get(sc, []))
+            cells.append("-" if m is None else (">" if miss else "") + f"{m:.1f}")
+        out.append(f"| {sc} | " + " | ".join(cells) + " |")
+    geo = []
+    for p in pols:
+        common = [sc for sc in scs if med(p, sc) is not None and med(base, sc) is not None]
+        g = math.exp(sum(math.log(med(p, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
+        g0 = math.exp(sum(math.log(med(base, sc) + SHIFT) for sc in common) / len(common)) - SHIFT
+        geo.append(f"{g:.1f} ({g / g0 - 1:+.0%})")
+    out.append("| **shifted geo. mean** (against base) | " + " | ".join(geo) + " |")
+    for key, title in (("wins", "improving sub-MIPs"), ("lost", "of them thrown away"), ("tries", "sub-MIPs")):
+        row = [f"{statistics.mean(r['stats'][key] for rs in by[p].values() for r in rs):.0f}" for p in pols]
+        out.append(f"| {title} (mean per run) | " + " | ".join(row) + " |")
+    return "\n".join(out)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "run":
+        run(sys.argv[2])
+    elif cmd == "table":
+        print(table(sys.argv[2], _arg("--base", "base")))
+    else:
+        print(__doc__)
