@@ -1555,3 +1555,38 @@ Plan, research review and the ranked queue: [GRAND_PLAN.md](GRAND_PLAN.md). Scor
 
   On the flat envelope capopt reaches 1e-4 in about 25 s; **the whole deficit to COPT sits between 3e-5 and 1e-5**, the plateau of near-equal schedules. In these proof runs 30-82% of the time comes after the last improvement, so bound-side work can pay here, and only here.
 * **Verdict**: two separate fronts. Lane P (the schedule) targets the cold certified solves; lane D (the bound) targets the last decade of the gap ladder. The October snapshot is the first row of PROGRESS.md.
+
+### E68-E71: the cold schedule race (offline evidence; the timed screen is E72)
+
+All four ideas come from the stored cold preset runs (final presets table, 60 runs) and from one-thread experiments on schedules taken from their traces. They are options on `solve`, off by default. No timing below comes from a parallel run.
+
+* **E68, a schedule from second zero (`cold_seed`).**
+  * In the stored runs the bound was already good enough for the certificate when the ramp-up ended, or within 2.5 s of it, on 9 of 10 scenarios. From there the solve only waits for the schedule.
+  * The first schedule (from HiGHS in a leaf, 3-10 s in) is 5% to 340% off the reference, and LNS takes it to within 10% in under a second on 9 of 10 scenarios. So the quality of the first schedule hardly matters; having one earlier does.
+  * `quick_seed` builds one without an LP: every project aims at its earliest start, placed in order of PV lost per year of delay per unit of spend (plus five other orders and 24 noisy copies), at the earliest year the cumulative budget allows. **5-11 ms, feasible on all 12 scenarios, 8-34% from the reference.** It ends in the smallest possible last year on 7 scenarios and one year later on 5 (1-3 projects to move).
+  * With a seed, LNS starts at once and the ramp-up prunes against the live incumbent, so it ends by itself once the schedule is within the target gap of every open node. The pruned nodes keep their own LP bounds, so the certificate arithmetic is unchanged.
+* **E69, late wins (`lns_merge`).** The LNS workers share one incumbent. A sub-MIP that improves the schedule it started from usually finishes after another worker has moved the incumbent, and is then thrown away.
+  * Stored runs: **22% of the improving sub-MIPs became an incumbent** (13-36% by scenario); the other 78% were discarded.
+  * Replaying a late win on top of the new incumbent (its moved projects take their new starts) rescues few: 12-16% of late wins in six untimed runs. The moves compete for the same cash. The option stays for its counters, which every run now logs.
+* **E70, stop sub-MIPs early (`lns_sub_gap`).** One thread, 18 neighbourhoods per cell, schedules 5%, 1% and 0.4% from the reference, 3 s limit. Gain in basis points of the reference objective per second of sub-MIP time:
+
+| Schedule is off by | Free projects | Solved to optimality (now) | Stop at a 1e-3 gap | Stop at a 1e-2 gap |
+|---|---|---|---|---|
+| 5% | 25 | 36 | 85 | 199 |
+| 5% | 45 | 25 | 32 | 90 |
+| 1% | 25 | 1.6 | 5.4 | 3.5 |
+| 1% | 45 | 2.6 | 6.1 | 5.7 |
+| 0.4% | 25 | 0.7 | 1.5 | 1.5 |
+| 0.4% | 45 | 0.7 | 0.5 | 0.8 |
+
+  A sub-MIP makes most of its gain in its first 10-20% (solved to optimality it takes 1.3-2.2 s and its last improvement lands near the end). The option stops each sub-MIP at a share (0.2 in the screen) of what the incumbent still has to gain for the certificate, so it turns exact again close to the finish. The master publishes its live bound to the workers for this.
+* **E71, a crossover neighbourhood (`lns_cross`).** One thread: 12 neighbourhood solves from the same schedule (3 scenarios x 3 levels x 3 rounds), then two ways of combining the improving ones. Gain in basis points:
+
+| Schedule is off by | Improving of 12 | Best single | Replayed on top of each other | Crossover sub-MIP |
+|---|---|---|---|---|
+| 3% | 9.4 | 73 | 86 (1.2x) | 136 (1.8x) |
+| 1% | 5.1 | 8.6 | 10.2 (1.2x) | 17.7 (2.0x) |
+| 0.4% | 7.2 | 3.4 | 4.0 (1.2x) | 8.0 (2.3x) |
+
+  The crossover frees the projects any improvement moved (57-114 of 233) and lets each move only inside the span of starts the schedules give it. It needs up to 3 s, so per second it yields 4-5 times an ordinary neighbourhood at the 1% and 0.4% levels. In the solver every improving sub-MIP result, kept or not, goes into a ring of 8 shared by the workers, and the crossover is one more neighbourhood kind for the adaptive selection.
+* **Not yet known**: whether any of this shortens a 20-worker solve. Parallel runs made while another job held 7 of the 20 cores were too noisy to read and are not reported. The screen (E72) runs on a quiet machine.
