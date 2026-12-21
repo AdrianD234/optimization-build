@@ -2,6 +2,7 @@
 
     python benchmarks/experiments/lp_dive.py run <name> --scenarios s2000_P50,cfadsds_P95 [--k 4] [--lds 0]
     python benchmarks/experiments/lp_dive.py table <name>
+    python benchmarks/experiments/lp_dive.py plan 8 --scenarios s2000_P50,cfadsds_P95
 
 A cold solve has no schedule until the ramp-up ends and a leaf MIP returns its first one (E74: 6% to 440% off). The
 root LP leaves only about a dozen of 233 projects fractional, so a dive on the pulse twin should reach a whole schedule
@@ -16,7 +17,9 @@ in a few dozen LPs. Rules, all started from the parent's basis (dual simplex):
 A child LP that is infeasible is skipped; when every choice is infeasible the option is forbidden and the LP is solved
 again. An LP-integral point is a schedule; it is scored with the exact evaluator. Counted: LPs, simplex iterations,
 CPU seconds (time.process_time). `--lds n` adds n further dives per rule that avoid the first dive's first choices
-(limited discrepancy). Results go to private/cpo/results/<name>/ (gitignored); the table holds ratios only.
+(limited discrepancy). `plan n` replays the solver's own dives (capopt.dive, solve(lp_dives=n)) one after the other,
+each giving up once its bound reaches the best schedule so far, and prints ratios only.
+Results go to private/cpo/results/<name>/ (gitignored); the table holds ratios only.
 """
 from __future__ import annotations
 
@@ -186,6 +189,35 @@ def run(name: str) -> None:
         print(table(name, [sc]), flush=True)
 
 
+def plan(n: int) -> None:
+    """The dives solve(lp_dives=n) makes: quality of the first and of the best, and the work of the first, of the
+    longest later one and of all together (the pool runs the later ones side by side)."""
+    _idle()
+    from capopt import instance as I
+    from capopt.dive import dive_plan, lp_dive
+    from capopt.evaluate import objective
+    from capopt.formulation import last_year_model
+    from capopt.parallel import _lp_node, _lp_solver
+
+    print("| Scenario | First dive above root | Best above root | Best off reference | CPU s first | longest later | all | "
+          "Gave up |\n|---|---|---|---|---|---|---|---|", flush=True)
+    for sc in _arg("--scenarios", "s2000_P50").split(","):
+        inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+        model = last_year_model(inst, inst.min_last_year(), "pulse", "cumulative")
+        root = _lp_node(model, []).bound
+        best, objs, cpu = np.inf, [], []
+        for width, deviate in dive_plan(n):
+            c0 = time.process_time()
+            st, _ = lp_dive(model, _lp_solver(model), width, deviate, lambda b: b >= best)
+            cpu.append(time.process_time() - c0)
+            objs.append(objective(inst, st) if st is not None else np.inf)
+            best = min(best, objs[-1])
+        above = lambda v: f"{(v - root) / abs(v):.2%}" if v < np.inf else "none"  # noqa: E731
+        ref = reference(sc)
+        print(f"| {sc} | {above(objs[0])} | {above(best)} | {(best - ref) / abs(ref):.2%} | {cpu[0]:.2f} | "
+              f"{max(cpu[1:], default=0):.2f} | {sum(cpu):.2f} | {sum(o == np.inf for o in objs)} of {n} |", flush=True)
+
+
 def table(name: str, only: list[str] | None = None) -> str:
     rows = ["| Scenario | Root bound below reference | Rule | Dive | Projects fixed | LPs | Iterations | CPU s | "
             "Schedule off by | Above the root bound |",
@@ -207,5 +239,7 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.argv[1] == "run":
         run(sys.argv[2])
+    elif sys.argv[1] == "plan":
+        plan(int(sys.argv[2]))
     else:
         print(table(sys.argv[2]))

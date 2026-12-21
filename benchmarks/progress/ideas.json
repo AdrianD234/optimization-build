@@ -110,13 +110,13 @@
    "updated": "2026-12-21"
   },
   {
-   "id": "P7", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "R1", "experiment": "E79",
+   "id": "P7", "lane": "P", "status": "testing", "tier": 1, "option": "lp_dives", "parent": "R1", "experiment": "E79",
    "title": "LP dives on the pulse twin for the first schedule",
    "hypothesis": "With the cheap pulse LP, fixing the largest split project and re-solving until nothing is split gives a schedule near 1% off in seconds, before any tree exists.",
-   "change": "`lp_dive.py`. Next: an opt-in stage in `solve` where the first free workers each run a different dive, LNS starts from the best, and the tree starts only if the certificate is still open.",
+   "change": "In the solver as `lp_dives` (opt-in): the master dives while the pool spawns, the workers each run a different dive, LNS starts from the best, and the tree starts only if the certificate is still open.",
    "assumptions": "Several dives side by side cost little more wall time than one; LNS improves a dive's schedule as fast as a leaf's.",
    "drop_rule": "Timed screen: under 5% gain on the shifted geometric mean, or a scenario more than 20% slower.",
-   "result": "One core, 12 scenarios, 8 dives each: the best is within 1% of the root LP bound on 8 of 12 (0.11-0.93%), 1.2-3.5% on the s1500 and s1750 ones; 0.4-6.1 CPU s for the best dive. Stored 20-worker runs need 8.5-62.5 s for the same quality, or stop before reaching it. Not timed.",
+   "result": "One core, 12 scenarios, 8 dives each: the best is within 1% of the root LP bound on 8 of 12 (0.11-0.93%), 1.2-3.5% on the s1500 and s1750 ones; 0.4-6.1 CPU s for the best dive. Stored 20-worker runs need 8.5-62.5 s for the same quality, or stop before reaching it. The solver's own plan of 20 dives: within 1% on 9 of 12, the first dive alone on 4. Not timed.",
    "counter_example": "Single dives are erratic: 0.01% to 46% off.",
    "updated": "2026-12-22"
   },

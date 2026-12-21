@@ -184,7 +184,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           root_extend: bool = False, best_first: bool = False, warm_triage: bool = False, cold_seed: bool = False,
           lns_merge: bool = False, lns_sub_gap: float = 0.0, lns_cross: int = 0,
           lazy_rampup: float = 0.0, tree_pulse: bool = False, tree_basis: bool = False,
-          mega_first: int = 0, layer_cuts: int = 0) -> Result:
+          mega_first: int = 0, layer_cuts: int = 0, lp_dives: int = 0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
     lns_big: the big-project LNS neighbourhood (E13), on by default (it only acts when lns_workers > 0).
@@ -213,6 +213,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     lns_wait_incumbent (E39): on a cold start the LNS workers join the tree until the first schedule appears.
     tree_pulse (E73): the tree's LPs (ramp-up, strong branching, re-splits, idle-time trees of other last years) are
     solved on the pulse twin of the step model: the same bounds for a fraction of the LP work (parallel.pulse_twin).
+    lp_dives (P7, E79): on a cold start, build the first schedules from this many LP dives on the pulse twin; the tree
+    starts only if none of them is within rel_gap of the root LP bound (see solve_parallel). 0 = off.
     tree_basis (E76): each tree LP of the parallel solve starts from its parent's basis (see solve_parallel).
     lazy_rampup (E72): with cold_seed, the tree is built only once the schedule is within this multiple of rel_gap
     of the root LP bound (see solve_parallel); 0 = at once.
@@ -367,7 +369,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            primal_options=primal_options, lns_wait_incumbent=lns_wait_incumbent,
                            lns_max_size=lns_max_size, root_extend=root_extend, cold_seed=cold_seed,
                            lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
-                           lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse, tree_basis=tree_basis)
+                           lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse, tree_basis=tree_basis,
+                           lp_dives=lp_dives)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven

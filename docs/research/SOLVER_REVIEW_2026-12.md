@@ -4,7 +4,7 @@
 
 | # | Lead | New here? | Evidence | Verdict |
 |---|---|---|---|---|
-| 1 | **LP diving on the pulse twin** | yes | Measured here, all 12 scenarios (E79): within 1% of the root bound on 8 of 12 in 0.4-6 CPU s per dive | **Build next** |
+| 1 | **LP diving on the pulse twin** | yes | Measured here, all 12 scenarios (E79): within 1% of the root bound on 8 of 12 in 0.4-6 CPU s per dive | Built as `lp_dives`, awaiting the timed screen |
 | 2 | **Dantzig-Wolfe block cuts**, one per block of years, strengthened | the per-block form is new; one combined cut was tried (GAP_ANATOMY 3.3) | Chen, Günlük, Lodi 2025: on hard temporal knapsacks 23 of 30 solved against 19 for Gurobi | Probe for the 1e-5 proof only |
 | 3 | **A pool of different good schedules** rather than one incumbent | partly (crossover, E71) | ReXi, Sept 2026: removing solution exchange costs 37% in primal integral, removing bound exchange 10% | Covered by `lns_cross`; dives would feed it |
 | 4 | **cuOpt on the GPU** | yes | Mittelmann's MIPfeas, 23 Nov 2026: best early solutions among open solvers, weak proofs | Hold: needs WSL2, beta, no solution import found |

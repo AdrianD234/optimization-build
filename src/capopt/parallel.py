@@ -28,6 +28,7 @@ import highspy
 import numpy as np
 
 from . import instance as I
+from .dive import dive_plan, lp_dive
 from .evaluate import evaluate, objective
 from .formulation import Model, last_year_model
 from .solve import new_highs, sink, sink_bound
@@ -455,6 +456,25 @@ def _offer(starts: np.ndarray, obj: float) -> None:
             _W["best_starts"][:] = [int(s) for s in starts]
 
 
+def _dive_task(width: int, deviate: int | None, t0: float, deadline: float) -> dict:
+    """P7: one LP dive (capopt.dive) on this worker's pulse twin; the schedule goes to the shared incumbent. Given up
+    once its LP bound reaches the incumbent."""
+    model: Model = _W["model"]
+    if model.encoding != "pulse":
+        if _W.get("twin") is None:
+            _W["twin"] = pulse_twin(model, _W["balance"])
+        model = _W["twin"]
+    start = time.time()
+    st, lps = lp_dive(model, _lp_solver(model), width, deviate,
+                      lambda b: bool(_W["stop"].value) or time.time() > deadline or b >= _W["best_val"].value)
+    v = objective(model.inst, st) if st is not None else np.inf
+    found = []
+    if v < _W["best_val"].value:
+        _offer(st, v)
+        found.append((time.time() - t0, v))
+    return {"found": found, "objective": v, "lps": lps, "seconds": time.time() - start}
+
+
 def _solve_leaf(splits: list[Split], time_limit: float, seed: int, t0: float, leaf_cutoff: bool = True,
                 slot: int = -1, start_bound: float = -np.inf) -> dict:
     _load_cuts()
@@ -793,7 +813,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    lns_max_size: int = 45, root_extend: bool = False, mega_first: int = 0,
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
-                   tree_pulse: bool = False, tree_basis: bool = False) -> ParallelResult:
+                   tree_pulse: bool = False, tree_basis: bool = False,
+                   lp_dives: int = 0) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -856,6 +877,10 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         the pool spawns. LNS then starts at once, whatever lns_after_rampup says, and the ramp-up prunes against the
         live incumbent, so it ends as soon as the schedule is within rel_gap of every open node. The stored cold
         preset runs all had a sufficient bound when their ramp-up ended and then waited for the schedule.
+    lp_dives (P7, E79): without an incumbent, build schedules from this many LP dives on the pulse twin before the
+        ramp-up: the first by the master while the pool spawns, the others on the workers, ahead of the LNS tasks. The
+        ramp-up waits for them (idle work meanwhile) and never starts if a dive is within rel_gap of the root bound.
+        As with cold_seed, LNS then starts at once and the ramp-up prunes against the live incumbent. 0 = off.
     lns_rins (E39): LNS also uses the LP-disagreement neighbourhood (see _lns_task).
     lns_alns (E20): adaptive neighbourhood selection in LNS (see _lns_task). The log totals tries/wins/seconds per kind.
     layer_cuts (E55): rounds of MIR cuts on the shortfall rows at the root (layers.mir_loop), shipped to the workers.
@@ -984,9 +1009,34 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 seeded = lns_workers > 0
                 log.append(f"seed schedule: objective {v:.6f}, built in {time.time() - ts:.2f}s, at "
                            f"{time.time() - t0:.1f}s")
+        root = None  # the root node, once something has solved it
+        dives: list = []
+        dived: list[dict] = []
+        if lp_dives > 0 and incumbent is None:  # P7: schedules from LP dives, the first while the pool spawns
+            root = _lp_node(lp_model, [])
+            twin = lp_model if lp_model.encoding == "pulse" else pulse_twin(model, balance)
+            plan = dive_plan(lp_dives)
+            ts = time.time()
+            st, lps = lp_dive(twin, _lp_solver(twin), *plan[0], stop=lambda b: time.time() - t0 > time_limit)
+            v = objective(inst, st) if st is not None else np.inf
+            dived.append({"objective": v, "lps": lps, "seconds": time.time() - ts})
+            if v < best_val.value:
+                with lock:
+                    best_val.value = v
+                    best_starts[:] = [int(x) for x in st]
+                trace.append((time.time() - t0, v))
+                sink(trace[-1][0], v, [int(x) for x in st])
+            if root is not None and root.bound >= tol():  # done, perhaps before the pool is even up
+                closed.append(root.bound)
+                log.append(f"lp dives: the first ({lps} LPs) is {(best_val.value - root.bound) / abs(best_val.value):.2%} "
+                           f"above the root bound at {time.time() - t0:.1f}s: no tree needed")
+                return _finish(best_val, best_starts, closed, trace, t0, leaves, pruned, log, resplits, rel_gap)
+            dives = [pool.submit(_dive_task, w, d, t0, t0 + time_limit) for w, d in plan[1:]]
+            seeded = lns_workers > 0
         lns_late = lns_after_rampup and not seeded
         # E39: with no incumbent yet, LNS has nothing to work on: give its workers to the tree until one exists
-        lns_pending = lns_wait_incumbent and not lns_late and best_val.value == np.inf and lns_workers > 0
+        lns_pending = (lns_wait_incumbent and not lns_late and not dives and best_val.value == np.inf
+                       and lns_workers > 0)
         lns = [] if (lns_late or lns_pending) else start_lns()
         shipped: list = []
         if cut_rounds:
@@ -1003,10 +1053,38 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         if cut_rounds or layer_cuts:  # infinite bounds as +-1e300 (JSON has no inf); HiGHS reads them as infinite
             cuts_path.write_text(json.dumps([[max(lo, -1e300), min(hi, 1e300), cols, vals]
                                              for lo, hi, cols, vals in shipped]), encoding="utf-8")
+        if dived:  # P7: hold the ramp-up until the dives are in, or one of them already certifies
+            best_dive, open_dives = best_val.value, list(dives)
+            while open_dives and time.time() - t0 < time_limit and not (cancel is not None and cancel.is_set()):
+                if best_val.value < best_dive:
+                    best_dive = best_val.value
+                    trace.append((time.time() - t0, best_dive))
+                    sink(trace[-1][0], best_dive, best_starts[:])
+                if root is not None and root.bound >= tol():
+                    break
+                open_dives = [f for f in open_dives if not f.done()]
+                if idle is not None:
+                    idle(best_val.value)
+                time.sleep(0.02)
+            dived += [f.result() for f in dives if f.done()]
+            done_dives = [d for d in dived if d["objective"] < np.inf]
+            gap = (f"{(best_val.value - root.bound) / abs(best_val.value):.2%} above the root bound"
+                   if root is not None and best_val.value < np.inf else "no schedule")
+            log.append(f"lp dives: {len(dived)} of {lp_dives} ended, {len(done_dives)} with a schedule, "
+                       f"{sum(d['lps'] for d in dived)} LPs, {sum(d['seconds'] for d in dived):.1f} worker-seconds; "
+                       f"{gap} at {time.time() - t0:.1f}s")
+            if root is not None and root.bound >= tol():  # certified by the root LP: nothing left for the workers
+                with lock:
+                    stop.value = 1
+                closed.append(root.bound)
+                if best_val.value < (trace[-1][1] if trace else np.inf):
+                    trace.append((time.time() - t0, best_val.value))
+                    sink(trace[-1][0], best_val.value, best_starts[:])
+                return _finish(best_val, best_starts, closed, trace, t0, leaves, pruned, log, resplits, rel_gap)
         free = workers if (lns_late or lns_pending) else workers - lns_workers
         sb_pool = pool if free >= 2 else None  # never queue behind LNS tasks that run for minutes
         if sb_candidates < 0:  # E23 auto: 16 candidates when the root LP smears many projects (CFADS), else 4
-            root = _lp_node(lp_model, [])
+            root = root if root is not None else _lp_node(lp_model, [])
             n_frac = root.n_frac if root is not None else 0
             sb_candidates = 16 if n_frac > 15 else 4
             log.append(f"strong branching: {sb_candidates} candidates ({n_frac} fractional projects at the root)")
@@ -1021,11 +1099,12 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 closed.append(cut)  # every schedule the fixings exclude costs at least this
                 log.append(f"reduced-cost fixing: {len(root_splits)} start-window bounds at the target cutoff, "
                            f"{time.time() - t0:.1f}s")
-        root = None
-        if seeded and (lns_sub_gap > 0 or lazy_rampup > 0):  # E70: LNS runs through the ramp-up: tell it the root
+        if root_splits:
+            root = None  # it was solved without them
+        if seeded and root is None and (lns_sub_gap > 0 or lazy_rampup > 0):  # E70: LNS runs through the ramp-up: tell it the root
             root = _lp_node(lp_model, list(root_splits))       # bound now
-            if root is not None:
-                gbound.value = root.bound
+        if seeded and root is not None:
+            gbound.value = root.bound
         if seeded and lazy_rampup > 0 and root is not None:  # E72: no tree until its bound is about to matter
             turns: list = []
             n_turns = wins = 0
@@ -1069,7 +1148,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                       else f"{len(ready)} of {workers} by the end"))
         if leaves:  # E70: the bound the LNS workers measure the remaining gap against (the main loop keeps it live)
             gbound.value = min(closed + [leaves[0].bound])
-        if seeded and best_val.value < trace[-1][1]:  # LNS improved the seed while the ramp-up ran
+        if seeded and best_val.value < (trace[-1][1] if trace else np.inf):  # LNS improved the seed while the ramp-up ran
             trace.append((time.time() - t0, best_val.value))
             sink(trace[-1][0], best_val.value, best_starts[:])
         if lns_late:
@@ -1248,6 +1327,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 else:
                     closed.append(r["bound"])
         stop.value = 1
+        for f in dives:  # P7: whatever the last dives found (most were read when the ramp-up started)
+            trace.extend(f.result()["found"])
         for f in lns:  # the tree finished first: stop and collect the LNS workers
             r = f.result()
             trace.extend(r["found"])
