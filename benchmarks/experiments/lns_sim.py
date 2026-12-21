@@ -45,7 +45,9 @@ def _arg(flag: str, default: str) -> str:
 def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: float = 30.0, target: float = 5e-3,
              start: str = "seed") -> dict:
     """One simulated LNS race. policy: sub_gap (share, 0 = exact), cross (ring size, 0 = off), merge (bool),
-    max_size (45), sub_limit (3.0 s), alns (True), big (True)."""
+    max_size (45), sub_limit (3.0 s), alns (True), big (True), score ("win" as the solver does it: a win scores 10
+    however long it took; "rate": a neighbourhood kind is chosen in proportion to its recent gain per CPU-second),
+    big_mult (3: the big-project neighbourhood's time limit as a multiple of sub_limit)."""
     from capopt import instance as I
     from capopt.evaluate import evaluate, objective
     from capopt.formulation import last_year_model
@@ -74,6 +76,8 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     sub_gap, ring_size = float(policy.get("sub_gap", 0.0)), int(policy.get("cross", 0))
     merge, max_size = bool(policy.get("merge", False)), int(policy.get("max_size", 45))
     sub_limit, alns, big = float(policy.get("sub_limit", 3.0)), bool(policy.get("alns", True)), bool(policy.get("big", True))
+    by_rate = policy.get("score", "win") == "rate"
+    big_mult = float(policy.get("big_mult", 3.0))  # the big-project neighbourhood's time limit, in sub_limits
     opt_sets = [set(int(x) for x in o) for o in model.options]
     big_ids = np.argsort([-float(sp.sum()) for sp in inst.spend])[:max(5, inst.n // 10)]
     base_kinds = 4 if inst.penalised else 3
@@ -81,10 +85,11 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     cross_kind = n_kinds - 1 if ring_size > 0 else -1
     ring: list[np.ndarray] = []  # newest last
     W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(25, max_size), "weights": np.ones(n_kinds),
-          "pending": None, "tries": 0} for w in range(workers)]
+          "pending": None, "tries": 0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
+          "seen": np.zeros(n_kinds, dtype=bool)} for w in range(workers)]
     trace = [(0.0, inc_val)]
     stats = {"tries": 0, "wins": 0, "late": 0, "merged": 0, "lost": 0, "cpu": 0.0,
-             "kinds": [[0, 0, 0.0] for _ in range(n_kinds)]}
+             "kinds": [[0, 0, 0.0, 0.0] for _ in range(n_kinds)]}  # tries, wins, CPU s, own gain in basis points
     events = [(0.0, w) for w in range(workers)]
     heapq.heapify(events)
     done_at = None
@@ -113,9 +118,19 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
                     inc, inc_val = st, obj
                     trace.append((t, obj))
             k = stats["kinds"][kind]
-            k[0] += 1; k[1] += won; k[2] += secs
-            score = 10.0 if won else (1.0 if status == "Optimal" else 0.0)
-            me["weights"][kind] = max(0.2, 0.8 * me["weights"][kind] + 0.2 * score)
+            gain = (cur_val - obj) / abs(ref) * 1e4 if won else 0.0  # against the schedule the sub-MIP started from
+            k[0] += 1; k[1] += won; k[2] += secs; k[3] += gain
+            if by_rate:  # recent gain per CPU-second, relative to the best kind; an untried kind keeps weight 1
+                first = not me["seen"][kind]
+                me["gain"][kind] = gain if first else 0.8 * me["gain"][kind] + 0.2 * gain
+                me["secs"][kind] = secs if first else 0.8 * me["secs"][kind] + 0.2 * secs
+                me["seen"][kind] = True
+                rate = me["gain"] / np.maximum(me["secs"], 1e-3)
+                top = float(rate[me["seen"]].max())
+                me["weights"] = np.where(me["seen"], np.maximum(0.05, rate / top) if top > 0 else 1.0, 1.0)
+            else:
+                score = 10.0 if won else (1.0 if status == "Optimal" else 0.0)
+                me["weights"][kind] = max(0.2, 0.8 * me["weights"][kind] + 0.2 * score)
             if kind != cross_kind:
                 me["size"] = min(max_size, me["size"] + 2) if status == "Optimal" else max(12, me["size"] - 3)
         if done_at is None and inc_val - bound <= target * abs(inc_val):
@@ -135,7 +150,7 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
             free = np.zeros(inst.n, dtype=bool)
             free[rng.choice(inst.n, size=min(size, inst.n), replace=False)] = True
             free[rng.choice(big_ids, size=int(rng.integers(1, 4)), replace=False)] = True
-            limit = 3 * sub_limit
+            limit = big_mult * sub_limit
         elif kind == 3:
             ev = evaluate(inst, cur)
             closing = np.asarray(ev["closing_balance_units"][:ev["last_build_year_index"]], dtype=float)

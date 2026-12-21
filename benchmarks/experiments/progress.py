@@ -130,10 +130,11 @@ def run_profile(rec: dict) -> dict:
         out["final_gap"] = (min(v for _, v in trace) - ref) / abs(ref)
         for q in WITHIN:
             out[f"t_{q:g}"] = next((t for t, v in trace if (v - ref) / abs(ref) <= q), None)
-    m = find(r"lns kinds \(tries/wins/s\): (.*)")
-    if m:
-        for i, (a, b, c) in enumerate(re.findall(r"k\d+ (\d+)/(\d+)/(\d+)", m.group(1))):
+    m = find(r"lns kinds \(tries/wins/s[^)]*\): (.*)")
+    if m:  # the gain in basis points per kind is logged from E78 on
+        for i, (a, b, c, d) in enumerate(re.findall(r"k\d+ (\d+)/(\d+)/(\d+)(?:/([\d.]+))?", m.group(1))):
             out[f"k{i}_tries"], out[f"k{i}_wins"], out[f"k{i}_s"] = int(a), int(b), int(c)
+            out[f"k{i}_bp"] = float(d) if d else None
     m = find(r"lns late wins: (\d+) of (\d+) .*?; (\d+) merged into it, (\d+) thrown away")
     if m:
         out["late"], out["merged"], out["thrown"] = int(m.group(1)), int(m.group(3)), int(m.group(4))

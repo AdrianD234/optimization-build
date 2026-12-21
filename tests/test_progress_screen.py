@@ -46,3 +46,12 @@ def test_no_second_table_when_every_run_is_certified(tmp_path, monkeypatch):
     _run(out, "s2000_P50", "p1_base", 0, 20.0, True, [[5.0, -99.0]])
     _run(out, "s2000_P50", "p1_new", 0, 10.0, True, [[4.0, -99.0]])
     assert "not always certified" not in P.screen(["demo"])
+
+
+def test_run_profile_reads_the_kind_tallies_with_and_without_gains():
+    P = _progress()
+    old = P.run_profile({"seconds": 9.0, "log": ["L=5: lns kinds (tries/wins/s): k0 8/6/5; k1 5/4/5"]})
+    assert (old["k1_tries"], old["k1_wins"], old["k1_s"], old["k1_bp"]) == (5, 4, 5, None)
+    new = P.run_profile({"seconds": 9.0,
+                         "log": ["L=5: lns kinds (tries/wins/s/gain in bp): k0 8/6/5/12.5; k1 5/4/5/0.0"]})
+    assert (new["k0_tries"], new["k0_s"], new["k0_bp"], new["k1_bp"]) == (8, 5, 12.5, 0.0)

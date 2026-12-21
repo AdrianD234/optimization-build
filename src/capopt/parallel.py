@@ -594,6 +594,7 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
     n_kinds += ring is not None
     weights = np.ones(n_kinds)
     k_tries, k_wins, k_secs = np.zeros(n_kinds, int), np.zeros(n_kinds, int), np.zeros(n_kinds)
+    k_gain = np.zeros(n_kinds)  # basis points of the objective gained against the schedule each sub-MIP started from
     last_val, last_t = _W["best_val"].value, time.time()
     while time.time() < deadline and not _W["stop"].value:
         if _W["best_val"].value < last_val:
@@ -689,6 +690,7 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             st = model.starts_from_solution(np.asarray(sol.col_value))
             obj = objective(inst, st)
             if obj < cur_val - 1e-9 * abs(cur_val):
+                k_gain[kind] += (cur_val - obj) / abs(cur_val) * 1e4
                 if ring is not None:  # E71: remember it for the crossover, whether or not it becomes the incumbent
                     with _W["lock"]:
                         slot = int(ring[1].value) % (len(ring[0]) // inst.n)
@@ -718,7 +720,7 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
         if kind != cross_kind:  # the crossover's size is set by the ring, not by `size`
             size = min(max_size, size + 2) if status == "Optimal" else max(12, size - 3)
     return {"tries": tries, "wins": wins, "found": found, "late": (int(late), int(merged), int(lost)),
-            "kinds": [(int(a), int(b), float(c)) for a, b, c in zip(k_tries, k_wins, k_secs)]}
+            "kinds": [(int(a), int(b), float(c), float(d)) for a, b, c, d in zip(k_tries, k_wins, k_secs, k_gain)]}
 
 
 def crossover_span(cur: np.ndarray, recent: np.ndarray, max_free: int = 120) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1257,8 +1259,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                        f"moved; {late_wins[2]} merged into it, {late_wins[3]} thrown away")
         if lns_kinds and any(lns_kinds):  # E20: which neighbourhood kinds won
             tot = np.sum([np.array(k, dtype=float) for k in lns_kinds if k], axis=0)
-            log.append("lns kinds (tries/wins/s): " + "; ".join(
-                f"k{i} {int(a)}/{int(b)}/{c:.0f}" for i, (a, b, c) in enumerate(tot)))
+            log.append("lns kinds (tries/wins/s/gain in bp): " + "; ".join(  # gain per second ranks the kinds
+                f"k{i} {int(a)}/{int(b)}/{c:.0f}/{d:.1f}" for i, (a, b, c, d) in enumerate(tot)))
         if best_val.value < last_seen:
             trace.append((time.time() - t0, best_val.value))
         if cap_s > 0:
