@@ -90,6 +90,7 @@ class Node:
     splits: list[Split] = field(compare=False)
     frac: list[tuple[float, int, int]] = field(compare=False, default_factory=list)  # (score, p, s) candidates
     n_frac: int = field(compare=False, default=0)  # projects fractional in the LP (all of them, not just the top 32)
+    basis: tuple | None = field(compare=False, default=None, repr=False)  # R2: its LP's optimal basis (_pack_basis)
 
 
 def _lp_solver(model: Model) -> highspy.Highs:
@@ -123,7 +124,63 @@ def pulse_twin(model: Model, balance: str) -> Model:
     return twin
 
 
-def _lp_node(model: Model, splits: list[Split]) -> Node | None:
+_STATUS = {int(s): s for s in highspy.HighsBasisStatus.__members__.values()}
+_LOWER, _BASIC, _UPPER, _ZERO = (int(getattr(highspy.HighsBasisStatus, k)) for k in ("kLower", "kBasic", "kUpper", "kZero"))
+
+
+def _basis_frame(model: Model) -> tuple:
+    """Per model: where a nonbasic column or row sits when its value does not say (no finite bound on one side), the
+    upper bounds, and which columns and rows have two distinct finite bounds, so the value has to decide."""
+    b = model.builder
+    frame = model.aux.get("basis_frame")
+    if frame is None or len(frame[1][0]) != len(b.row_lo):
+        out = []
+        for lo, hi in ((b.lb, b.ub), (b.row_lo, b.row_hi)):
+            lo, hi = np.asarray(lo, dtype=float), np.asarray(hi, dtype=float)
+            fl, fh = lo > -1e29, hi < 1e29
+            out.append((np.where(fl, _LOWER, np.where(fh, _UPPER, _ZERO)).astype(np.int8), hi, fl & fh & (hi > lo)))
+        frame = model.aux["basis_frame"] = tuple(out)
+    return frame
+
+
+def _pack_basis(model: Model, h: highspy.Highs, x: np.ndarray) -> tuple | None:
+    """R2: the optimal basis of the LP `h` has just solved, small enough to travel with a task: the basic variables
+    and the nonbasic columns and rows that sit at their upper bound. On the 233-project pulse models this is 2 kB and
+    0.04 ms to pack, 0.3-0.4 ms to unpack, against 25-45 ms for the LP; reading the full status vectors through
+    highspy costs 1.6-2.5 ms (one Python object per entry)."""
+    (_, col_hi, col_two), (_, row_hi, row_two) = _basis_frame(model)
+    status, basic = h.getBasicVariables()
+    if status != highspy.HighsStatus.kOk or len(basic) != len(row_hi):
+        return None
+    basic = np.asarray(basic, dtype=np.int32)
+    rows = np.asarray(h.getSolution().row_value)
+    up = lambda v, hi, two: np.nonzero(two & (v >= hi - 1e-9 * np.maximum(1.0, np.abs(hi))))[0].astype(np.int32)  # noqa: E731
+    return len(col_hi), basic, up(x, col_hi, col_two), up(rows, row_hi, row_two)
+
+
+def _unpack_basis(model: Model, packed: tuple | None) -> highspy.HighsBasis | None:
+    """The basis for HiGHS, or None if it was made for another shape of model (rows added since). A nonbasic entry on
+    the wrong bound costs simplex iterations, never correctness: the LP is solved to optimality from any basis."""
+    (col, _, _), (row, _, _) = _basis_frame(model)
+    if packed is None or packed[0] != len(col) or len(packed[1]) != len(row):
+        return None
+    _, basic, up_cols, up_rows = packed
+    col, row = col.copy(), row.copy()
+    col[up_cols] = _UPPER
+    row[up_rows] = _UPPER
+    col[basic[basic >= 0]] = _BASIC
+    row[-basic[basic < 0] - 1] = _BASIC
+    out = highspy.HighsBasis()
+    out.col_status = [_STATUS[i] for i in col.tolist()]
+    out.row_status = [_STATUS[i] for i in row.tolist()]
+    out.valid = True
+    return out
+
+
+def _lp_node(model: Model, splits: list[Split], basis: tuple | None = None) -> Node | None:
+    """The LP relaxation under `splits`, or None if it is infeasible. basis (R2): the packed basis to start from, in
+    practice the parent's; without one the solver starts from the last LP it solved. A model with aux["keep_basis"]
+    returns nodes that carry their own basis."""
     bc = split_bounds(model, splits)
     if bc is None:
         return None
@@ -132,6 +189,10 @@ def _lp_node(model: Model, splits: list[Split]) -> Node | None:
     idx = np.array(cols, dtype=np.int32)
     if cols:
         h.changeColsBounds(len(cols), idx, np.array(lbs), np.array(ubs))
+    start = _unpack_basis(model, basis) if basis is not None else None
+    if start is not None:
+        h.setBasis(start)  # a refusal leaves the solver on its own basis
+    packed = None
     try:
         h.run()
         status = h.getModelStatus()
@@ -150,6 +211,8 @@ def _lp_node(model: Model, splits: list[Split]) -> Node | None:
         ok = status == highspy.HighsModelStatus.kOptimal
         x = np.asarray(h_used.getSolution().col_value) if ok else None
         obj = h_used.getInfo().objective_function_value if ok else None
+        if ok and model.aux.get("keep_basis"):
+            packed = _pack_basis(model, h_used, x)
     finally:  # restore the model's own bounds for the next node
         if cols:
             h.changeColsBounds(len(cols), idx, np.array([model.builder.lb[c] for c in cols]),
@@ -174,7 +237,7 @@ def _lp_node(model: Model, splits: list[Split]) -> Node | None:
         first = [c for c in cand if c[1] in pri]
         if first:
             cand = first
-    return Node(model.user(obj), splits, cand[:32], n_frac)
+    return Node(model.user(obj), splits, cand[:32], n_frac, packed)
 
 
 def _branch(model: Model, node: Node, sb_candidates: int = 0, pool=None,
@@ -184,16 +247,18 @@ def _branch(model: Model, node: Node, sb_candidates: int = 0, pool=None,
     the best product of bound gains (an infeasible child scores infinite: that split is a fixing). The gap anatomy study
     measured 219 LP nodes to a 1e-4 gap this way, against 849 with the default rule.
     E12 (pool given): the candidates' child LPs run on the worker pool, one task per candidate."""
+    kids = lambda p, s: (_lp_node(model, node.splits + [(p, s, 0)], node.basis),  # noqa: E731
+                         _lp_node(model, node.splits + [(p, s, 1)], node.basis))
     if sb_candidates <= 1:
         _, p, s = node.frac[0]
-        return _lp_node(model, node.splits + [(p, s, 0)]), _lp_node(model, node.splits + [(p, s, 1)])
+        return kids(p, s)
     cands = [(p, s) for _, p, s in node.frac[:sb_candidates]]
     if pool is None:
-        results = [(_lp_node(model, node.splits + [(p, s, 0)]), _lp_node(model, node.splits + [(p, s, 1)]))
-                   for p, s in cands]
+        results = [kids(p, s) for p, s in cands]
     else:
-        twin = bool(model.aux.get("twin"))
-        results = [f.result() for f in [pool.submit(_sb_task, node.splits, p, s, twin) for p, s in cands]]
+        twin, keep = bool(model.aux.get("twin")), bool(model.aux.get("keep_basis"))
+        results = [f.result() for f in [pool.submit(_sb_task, node.splits, p, s, twin, node.basis, keep)
+                                        for p, s in cands]]
     return _sb_pick(node, results, cutoff)
 
 
@@ -309,8 +374,8 @@ def _ramp_up_batched(model: Model, n_leaves: int, cut: Callable[[], float], k: i
                 done.append(node)
             else:
                 batch.append(node)
-        twin = bool(model.aux.get("twin"))
-        futs = [[pool.submit(_sb_task, n.splits, p, s, twin) for _, p, s in n.frac[:k]] for n in batch]
+        twin, keep = bool(model.aux.get("twin")), bool(model.aux.get("keep_basis"))
+        futs = [[pool.submit(_sb_task, n.splits, p, s, twin, n.basis, keep) for _, p, s in n.frac[:k]] for n in batch]
         for node, fl in zip(batch, futs):
             for child in _sb_pick(node, [f.result() for f in fl], cut()):
                 if child is None or child.bound >= cut():
@@ -363,17 +428,22 @@ def _load_cuts() -> None:
     _W["cuts_loaded"] = True
 
 
-def _sb_task(splits: list[Split], p: int, s: int, twin: bool = False) -> tuple[Node | None, Node | None]:
+def _sb_task(splits: list[Split], p: int, s: int, twin: bool = False, basis: tuple | None = None,
+             keep: bool = False) -> tuple[Node | None, Node | None]:
     """E12: one strong-branching candidate's two child LPs, on a worker (same model and cuts as the master).
     twin (E73): solve them on the worker's pulse twin of the model (built on first use; the master only asks for it
-    when no cut rows were shipped)."""
+    when no cut rows were shipped).
+    basis, keep (R2): start both children from the parent's basis instead of the last LP this worker happened to
+    solve, and send each child's basis back with it."""
     _load_cuts()
     model: Model = _W["model"]
     if twin:
         if _W.get("twin") is None:
             _W["twin"] = pulse_twin(model, _W["balance"])
         model = _W["twin"]
-    return _lp_node(model, splits + [(p, s, 0)]), _lp_node(model, splits + [(p, s, 1)])
+    if keep:
+        model.aux["keep_basis"] = True
+    return _lp_node(model, splits + [(p, s, 0)], basis), _lp_node(model, splits + [(p, s, 1)], basis)
 
 
 def _offer(starts: np.ndarray, obj: float) -> None:
@@ -721,7 +791,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    lns_max_size: int = 45, root_extend: bool = False, mega_first: int = 0,
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
-                   tree_pulse: bool = False) -> ParallelResult:
+                   tree_pulse: bool = False, tree_basis: bool = False) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -770,6 +840,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     tree_pulse (E73): solve the tree's LPs (ramp-up, strong branching, re-splits) on the pulse twin of a step model
         (see pulse_twin): the same bounds for a fraction of the LP work. Ignored with the pulse encoding, and when
         root cuts are in use (the cut rows are written for the model's own columns).
+    tree_basis (E76): every tree LP starts from its parent's optimal basis, which travels with the task, instead of
+        from the last LP the worker solved (some other part of the tree; cold for a worker's first LP).
     lazy_rampup (E72): with cold_seed, hold the ramp-up back while the schedule is further than lazy_rampup x rel_gap
         from the root LP bound; until then the tree's workers run LNS too, in one-second turns. If the root bound alone
         certifies the schedule the tree is never built. The hold also ends when the schedule has not improved for 5 s.
@@ -814,6 +886,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     lp_model = model  # the model the tree's LPs are solved on
     if tree_pulse and encoding == "step" and not cut_rounds and not (layer_cuts and inst.layers is not None):
         lp_model = pulse_twin(model, balance)
+    if tree_basis:
+        lp_model.aux["keep_basis"] = True
     log: list[str] = []
     ctx = mp.get_context("spawn")
     lock = ctx.Lock()
@@ -987,7 +1061,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         log.append(f"ramp-up: {len(leaves)} leaves, {pruned} pruned, {time.time() - t0:.1f}s")
         # where the time before the leaves went (the figure above counts from the start of the solve)
         log.append(f"ramp-up phases: tree {time.time() - t_ramp:.2f}s from {t_ramp - t0:.2f}s"
-                   + (" (pulse LPs)" if lp_model is not model else "") + "; workers ready "
+                   + (" (pulse LPs)" if lp_model is not model else "") + (" (parent basis)" if tree_basis else "")
+                   + "; workers ready "
                    + (f"{min(ready) - t0:.2f}-{max(ready) - t0:.2f}s" if len(ready) == workers
                       else f"{len(ready)} of {workers} by the end"))
         if leaves:  # E70: the bound the LNS workers measure the remaining gap against (the main loop keeps it live)

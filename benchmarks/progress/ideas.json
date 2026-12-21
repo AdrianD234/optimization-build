@@ -72,18 +72,18 @@
    "change": "Ramp-up, strong-branching and re-split LPs run on a pulse copy of the model; leaves and LNS keep the step model. Decisions (project, year, side) mean the same in both.",
    "assumptions": "The ramp-up's wall time is mostly LP work rather than worker start-up; fewer CPU-seconds per LP also means less contention on 20 busy cores.",
    "drop_rule": "Timed screen: the tree phase of the ramp-up (new log line) does not shrink by at least half, or cold solves are not faster.",
-   "result": "One core, 12 scenarios, same 184 LPs: 3.7-7.7 times less CPU (x0.18 geometric mean), root bounds equal to 9e-15. Same 24 leaves on 7 of 12; on the other 5 near-tied candidates resolve differently and the tree's worst-leaf gain is x0.995-1.000 of today's. Not timed yet (e73_screen).",
+   "result": "One core, 12 scenarios, same 184 LPs: 3.7-7.7 times less CPU (x0.18 geometric mean), root bounds equal to 9e-15. Same 24 leaves on 7 of 12; on the other 5 near-tied candidates resolve differently and the tree's worst-leaf gain is x0.995-1.000 of today's. Replayed as the 8-worker pool does it (E76): x0.18 of today's CPU and makespan (0.12-0.26). Not timed yet (e73_screen).",
    "counter_example": null,
    "updated": "2026-12-21"
   },
   {
-   "id": "R2", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "R1", "experiment": "E73",
+   "id": "R2", "lane": "P", "status": "testing", "tier": 1, "option": "tree_basis", "parent": "R1", "experiment": "E76",
    "title": "Start each child LP from its parent's basis",
    "hypothesis": "A worker's LP solver holds the basis of whatever node it solved last; the parent's optimal basis is closer.",
-   "change": "Nodes carry their optimal basis; strong-branching tasks set it before solving the two children.",
+   "change": "Nodes carry their optimal basis in packed form (basic variables plus nonbasic entries at upper: 2 kB on the pulse model); strong-branching tasks start both children from it.",
    "assumptions": "Shipping a basis to a worker costs less than the iterations it saves.",
-   "drop_rule": "Under 20% fewer CPU-seconds on top of R1 at tier 1, or no wall-time gain once R1 is in.",
-   "result": "Measured in the E73 probe (not in the solver), one core, 12 scenarios: x0.13 of today's CPU against x0.18 for R1 alone (28% less on top), x0.68 on the step model. The tree differs from today's on 5 of 12 (another optimal vertex of the same LP); worst-leaf gain x0.996-1.047.",
+   "drop_rule": "Timed screen: the tree phase (log line `ramp-up phases`) is not at least 25% shorter than with R1 alone, or cold solves are not faster.",
+   "result": "One core, 12 scenarios, replayed as the 8-worker pool does it (each worker holds its own last basis): half the simplex iterations of the pulse LPs (x0.48, 0.42-0.53) and half the CPU; with R1 a tenth of today's LP work against a fifth for R1 alone. Same worst-leaf bound. Packing costs 0.04 ms and unpacking 0.3-0.4 ms against 25-45 ms per LP. In the solver as `tree_basis` (opt-in). Not timed yet (e73_screen arms p05_pulsebasis, p1_pulsebasis).",
    "counter_example": null,
    "updated": "2026-12-21"
   },
@@ -165,14 +165,14 @@
    "updated": "2026-12-20"
   },
   {
-   "id": "D2", "lane": "D", "status": "testing", "tier": 1, "option": null, "parent": null, "experiment": "E75",
+   "id": "D2", "lane": "D", "status": "dropped", "tier": 1, "option": null, "parent": null, "experiment": "E75",
    "title": "Conflict census: pairs and triangles of starts that cannot coexist",
    "hypothesis": "Funding conflicts between start options give clique cuts no single row implies.",
    "change": "`tier0.py d2`: count conflicting pairs (exact single-row bound) and triangles no single year explains. `tier0.py d2tree`: separate the cuts at the root LP and compare the LP tree's bound with and without the rows.",
    "assumptions": "HiGHS does not already derive these cliques inside a leaf MIP; the LP tree has no clique machinery, so its gain is an upper estimate.",
    "drop_rule": "Zero triangles beyond one row (met on 8 of 12 scenarios). Where cuts exist: no better bound at a fixed node count on fixed hard leaves solved by HiGHS with the rows added.",
-   "result": "One core, LP bounds only. No conflicts at all on the six flat-envelope scenarios and cfads_P50; 2 pairs on cfads_P95; 91 pairs and 19 triangles on cfadsds_P50, none violated by the root LP. cfadsds_P95 and P95high: 514 pairs, 174 triangles, 6 cuts violated at the root; with them the LP tree's bound gap is 14-18% smaller at 24, 60 and 120 leaves (a tree with the cuts matches one 2-2.5 times its size), same LP work, and none of 1,615 stored schedules violates a cut. Next: tier 1 on fixed leaves with HiGHS.",
-   "counter_example": null,
+   "result": "One core, LP bounds only. No conflicts at all on the six flat-envelope scenarios and cfads_P50; 2 pairs on cfads_P95; 91 pairs and 19 triangles on cfadsds_P50, none violated by the root LP. cfadsds_P95 and P95high: 514 pairs, 174 triangles, 6 cuts violated at the root; with them the LP tree's bound gap is 14-18% smaller at 24, 60 and 120 leaves (a tree with the cuts matches one 2-2.5 times its size), same LP work, and none of 1,615 stored schedules violates a cut. Leaf test (`tier0.py d2leaf`, 24 leaves of cfadsds_P95, HiGHS, one thread, reference as cutoff, 300 nodes): 3.31 M simplex iterations without the rows, 3.04 M with (x0.92); 10 leaves over 10% better, 6 over 10% worse; 23 of 24 closed either way.",
+   "counter_example": "The LP tree's gain does not reach the leaves: HiGHS closes half of the 24 leaves at the root node (12 without the rows, 11 with), per-leaf work ratios run from x0.25 to x1.42, and the one leaf left open had the worse bound with the cuts. Reopen only if the LP tree becomes the proof engine (D4).",
    "updated": "2026-12-21"
   },
   {

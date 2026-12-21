@@ -1617,7 +1617,7 @@ The ramp-up tree solves 184 child LPs (24 leaves, 4 strong-branching candidates)
 
 * **The pulse LPs need 3.7 to 7.7 times less CPU** (5.5 times on the geometric mean): about six times fewer simplex iterations, each on a basis 20-28 times smaller.
 * **The bounds are the same.** The root LP bounds of the four variants agree to 9e-15 on every scenario. The pulse tree has exactly today's 24 leaves on 7 of 12 scenarios. On the other 5 some leaves differ, and so do they when the step LPs merely start from another basis (5 of 12 as well): strong branching picks among near-tied candidates, and a different optimal vertex of the same LP changes the pick. The bound the tree proves (its worst leaf, as a gain over the root) is x0.995 to x1.000 of today's on all 12.
-* **Starting each child from its parent's basis instead of the last LP solved** takes a further quarter off (x0.13 in total). In the pool the parent's basis has to travel to the worker with the task; this is measured, not built (idea R2).
+* **Starting each child from its parent's basis instead of the last LP solved** takes a further quarter off in this serial replay (x0.13 in total). In the pool it is worth more: see E76.
 * **In the solver**: option `tree_pulse` on `solve`, off by default. The master and each tree worker build the pulse twin once (0.2 s); the root LP, the ramp-up, and re-splits use it. It is ignored when the pulse encoding is already in use, and when cut rounds or layer cuts add rows to the step model. Tests: the twin tree has the step tree's bounds on pack instances, no node bound exceeds the best schedule the node contains (brute force, 8 seeds), and the pooled solve matches brute force and keeps the certificate honest on two presets (CI).
 * **Not yet known: the wall time.** In the stored 20-worker runs the ramp-up ends at 3.0-8.3 s. That span also holds worker start-up (import, instance load and model build measured at about 0.5 s in one process) and pool overhead, so x0.18 on the LP work is a ceiling for the tree phase, not a forecast for the solve. Every run now logs `ramp-up phases: tree ..s from ..s; workers ready ..s`, so the timed screen (`e73_screen`: `tree_pulse` alone, with early stopping and crossover, and with everything, at 1% and 0.5%, 9 scenarios, 2 seeds) splits the two.
 
@@ -1663,11 +1663,11 @@ Three questions asked of the stored cold preset runs (final presets table: 60 ru
   * The LP-disagreement signal is better on every row (the top 45 projects by LP distance are 57-93% later movers at the earlier freezes). That neighbourhood exists (`lns_rins`, E39) and was within seed noise when timed. So knowing which projects to free is not what limits the search.
 * **Verdict**: the time before the first leaf schedule is the part of a cold solve that nothing above shortens, and it is 47% of a 1% solve and 24% of a 0.5% solve (medians, E67). E73 goes after it directly.
 
-### E75: conflict census (D2): starts that cannot coexist (tier 0 and one-core LP bounds)
+### E75: conflict census (D2): starts that cannot coexist (tier 0, one-core LP bounds and leaf work counts)
 
 The question from the plan: do funding conflicts between start options give cuts that no single budget row implies? Expected answer: no. `tier0.py d2` counts, on the last-year model of each scenario, the pairs of start options (of two projects) whose spend together exceeds the cumulative funding in some year, and the triangles of pairwise conflicts whose three conflicts sit in different years, so no single row sees all three. `tier0.py d2tree` then separates those cuts at the root LP and grows the strong-branching LP tree with and without them.
 
-* **Evidence type**: counts on the model, and LP bounds on one core. No leaf MIP was solved and nothing was timed.
+* **Evidence type**: counts on the model, LP bounds, and node and iteration counts of leaf MIPs, all on one core. Nothing was timed.
 
 | Family | Scenarios | Conflicting pairs of options | Project pairs | Triangles beyond one row | Cuts the root LP violates |
 |---|---|---|---|---|---|
@@ -1688,5 +1688,34 @@ The question from the plan: do funding conflicts between start options give cuts
   * At the root the cuts close 3% of the gap. In the tree they are worth more: the gap is **14-18% smaller at every size**, and a tree with the cuts matches a tree 2 to 2.5 times its size without them (24 leaves with cuts 0.163% against 60 without 0.164%; 60 with 0.141% against 120 without 0.143%). The LP work is the same (78 against 81 CPU seconds, 74 against 71).
   * Validity check: none of the 1,615 stored schedules that lie in these two models (1,176 and 439, from every campaign) violates a cut.
 * **What it could buy**: nothing at the 1% and 0.5% targets, where the root bound already suffices. At 1e-3 and tighter the bound is what a solve waits for (E67), and these two scenarios are among the slowest there.
-* **What is not known**: whether HiGHS already finds these conflicts inside a leaf MIP (its probing and clique table see pair conflicts; triangles across years are less likely). The LP tree has no such machinery, so the table is an upper estimate of the effect on a solve. Next test, tier 1 on one core: a fixed set of hard leaves from stored proof runs, solved to a fixed node count with and without the six rows, comparing the bound reached. If the rows help there, they go into the model as rows built with the last-year model (opt-in), behind the usual brute-force parity test.
-* **Verdict**: not dropped (the drop rule was "zero"); one family, tight gaps only. Registry: D2, status testing.
+* **Does HiGHS need them? No.** `tier0.py d2leaf`: the 24 leaves of today's tree on cfadsds_P95, each solved by HiGHS as the step MIP the solver runs (one thread, the reference objective as cutoff, 300-node limit), with and without the six rows. Work counts, not time:
+
+| 24 leaves of cfadsds_P95 | Without the cuts | With |
+|---|---|---|
+| Leaves closed within 300 nodes | 23 | 23 |
+| Nodes | 982 | 882 |
+| Simplex iterations | 3.31 M | 3.04 M (x0.92) |
+| Leaves with over 10% less / more work | | 10 / 6 |
+
+  * The total is 8% less work, made of per-leaf ratios from x0.25 to x1.42 in both directions. The one leaf neither arm closed had the worse bound with the cuts at 300 nodes (0.131% against 0.060% below the reference). Adding any six rows changes HiGHS' path by this much, so the 8% is not distinguishable from that scatter on one seed.
+  * The LP tree's 14-18% does not carry into the leaves: HiGHS' own root work (its cuts and its conflict detection) already closes half of the 24 leaves at the root node (12 without the rows, 11 with).
+* **Verdict**: dropped. Nothing on 8 of 12 scenarios; on the family that has conflicts, at most a few percent of leaf work at the tightest gaps. The census and both checks stay in `tier0.py`. Reopen only if the LP tree itself becomes the proof engine (D4), where the cuts are worth a tree 2 to 2.5 times the size.
+
+### E76: tree LPs start from their parent's basis (`tree_basis`, tier 1, one core)
+
+A tree worker's LP solver holds the basis of the last LP that worker solved. In the serial replay of E73 that is a sibling or a near relative. In the pool it is whatever task the worker happened to get last, from some other part of the tree, and its first LP starts cold. `ramp_lp.py pool` replays the ramp-up as the pool runs it, in one process: 8 LP solvers, rounds of 4 nodes (16 tasks, one candidate's two child LPs each), each task to the solver that is free first.
+
+* **Evidence type: deterministic iteration counts and CPU seconds on one core**, 12 scenarios (`ramp_lp.py pooltable e73_ramp_pool`). The makespan is the CPU of the busiest solver summed over the 7 rounds: a stand-in for the tree phase's wall time that leaves out the master, the pool's overhead and contention between cores. No parallel run and no wall time.
+
+| | Today (step LPs) | Pulse LPs (E73) | Pulse LPs from the parent's basis |
+|---|---|---|---|
+| Simplex iterations per LP | 1840 | 277 | 133 |
+| CPU, ratio to today (range over scenarios) | 25-86 s | x0.18 (0.12-0.23) | x0.09 (0.05-0.12) |
+| Makespan, ratio to today | 4.2-15.3 s | x0.18 (0.12-0.26) | x0.09 (0.05-0.14) |
+| Bound the tree proves (worst leaf) | | same | same |
+
+* **Dealt out over 8 solvers, today's LPs need 59% more iterations than in the serial replay** (1840 against 1161 per LP), and the pulse LPs 41% more. That is the cost of starting from an unrelated basis.
+* **From the parent's basis the pulse LPs need half the iterations** (x0.48, 0.42-0.53 on every scenario) and half the CPU. With E73 that is **a tenth of today's LP work** in the ramp-up, against a fifth for E73 alone. (One CPU figure, s1750_P50 with parent bases, read x1.28 instead of x0.55 on the first pass while memory was short; its iteration count was normal and a rerun gave x0.55. The table uses the rerun.)
+* **In the solver**: option `tree_basis`, off by default. A node carries its optimal basis as the list of basic variables plus the nonbasic columns and rows at their upper bound: 2 kB on the pulse model, 0.04 ms to pack and 0.3-0.4 ms to unpack, against 25-45 ms for the LP it starts. Reading HiGHS' full status vectors through highspy would cost 1.6-2.5 ms a basis. A basis made before the model gained rows is ignored. A wrong entry can cost iterations, never the bound: the LP is solved to optimality from any start.
+* **Tests**: a packed basis re-solves its own LP in zero iterations (step and pulse); children from the parent's basis have the cold bounds for less than half the iterations; a worker starts from the basis it is sent and returns the children's; pooled solves match brute force and keep the certificate honest (CI).
+* **Not yet known: the wall time**, for the same reason as E73. On the replay's makespan the tree phase would go from 4.2-15.3 CPU seconds to 0.5-1.2, but those are CPU seconds on a loaded machine and the stored 20-worker ramp-ups end at 3.0-8.3 s including start-up. `e73_screen` now has arms `p05_pulsebasis` and `p1_pulsebasis` (162 runs).

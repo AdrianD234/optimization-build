@@ -1,8 +1,9 @@
-"""Grand plan, tier 0: tests on stored traces and instance data only (no MIP, one process, any machine load).
+"""Grand plan, tiers 0 and 1: tests on stored traces and instance data (one process, one thread, any machine load).
 
     python benchmarks/experiments/tier0.py p2 <campaign> [<campaign> ...] [--top 45] [--window 5]
     python benchmarks/experiments/tier0.py d2 [--scenarios s2000_P50,cfadsds_P95]
     python benchmarks/experiments/tier0.py d2tree [--scenarios cfadsds_P95] [--leaves 24,60,120]
+    python benchmarks/experiments/tier0.py d2leaf [--scenarios cfadsds_P95] [--hard 4] [--nodes 3000] [--marks 1,300,1000]
 
 p2 (GRAND_PLAN lane P): do the projects whose start moved in the recent improving schedules keep moving? Each stored
     cold run's trace holds the full schedule at every improvement. The trace is frozen at three points (the third
@@ -23,8 +24,10 @@ d2 (lane D): a census of start pairs that cannot both be chosen. For two project
     that the root LP's solution violates, since only those could tighten the bound.
 d2tree (tier 1, LPs only): the same cuts added to the root, checked against the stored schedules, and the bound of the
     strong-branching LP tree with and without them. Shadow mode: nothing here enters the solver.
+d2leaf (tier 1, one thread): the weakest leaves of today's tree solved by HiGHS as step MIPs with and without the cut
+    rows, to a node limit with the reference objective as cutoff: the bound reached at fixed node counts.
 
-Both read private/cpo (real data, gitignored) and print aggregates.
+All read private/cpo (real data, gitignored) and print aggregates.
 """
 from __future__ import annotations
 
@@ -215,6 +218,25 @@ def d2(scenarios: list[str]) -> str:
     return "\n".join(out)
 
 
+def _root_cuts(model, over, nbrs) -> tuple[list[list[int]], float, float]:
+    """Separate the conflict cuts at the root LP until none is violated: the cuts, and the LP bound before and after."""
+    from capopt.parallel import _highs
+
+    h = _highs(model, [], True, np.inf)
+    h.run()
+    z0 = model.user(h.getInfo().objective_function_value)
+    cuts: list[list[int]] = []
+    for _ in range(20):
+        new = violated_cuts(model, over, nbrs, np.asarray(h.getSolution().col_value))
+        if not new:
+            break
+        for c in new:
+            h.addRow(-np.inf, 1.0, len(c), np.array(c, dtype=np.int32), np.ones(len(c)))
+        cuts += new
+        h.run()
+    return cuts, z0, model.user(h.getInfo().objective_function_value)
+
+
 def d2tree(scenarios: list[str], sizes: list[int]) -> str:
     """Do the conflict cuts move the bound? Separate them at the root LP until none is violated, check them against
     every stored schedule that lies in this model, then grow the strong-branching LP tree (4 candidates) with and
@@ -222,7 +244,7 @@ def d2tree(scenarios: list[str], sizes: list[int]) -> str:
     import time
 
     from capopt.formulation import last_year_model
-    from capopt.parallel import _highs, ramp_up
+    from capopt.parallel import ramp_up
 
     out = ["| Scenario | Cuts | Stored schedules checked / violating | Root gap | with cuts | "
            + " | ".join(f"{n} leaves | with cuts" for n in sizes) + " | LP seconds without / with |",
@@ -232,19 +254,7 @@ def d2tree(scenarios: list[str], sizes: list[int]) -> str:
         ref = float(json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
                     ["evaluator_objective"])
         gap = lambda v: (ref - v) / abs(ref)  # noqa: E731
-        h = _highs(model, [], True, np.inf)
-        h.run()
-        z0 = model.user(h.getInfo().objective_function_value)
-        cuts: list[list[int]] = []
-        for _ in range(20):
-            new = violated_cuts(model, over, nbrs, np.asarray(h.getSolution().col_value))
-            if not new:
-                break
-            for c in new:
-                h.addRow(-np.inf, 1.0, len(c), np.array(c, dtype=np.int32), np.ones(len(c)))
-            cuts += new
-            h.run()
-        z1 = model.user(h.getInfo().objective_function_value)
+        cuts, z0, z1 = _root_cuts(model, over, nbrs)
         col_of = {(p, int(o)): c for p, (opts, cs) in enumerate(zip(model.options, model.start_cols)) for o, c in zip(opts, cs)}
         checked = bad = 0
         for tf in (CPO / "results").glob(f"*/*{sc}__*.trace.jsonl"):
@@ -272,6 +282,74 @@ def d2tree(scenarios: list[str], sizes: list[int]) -> str:
     return "\n".join(out)
 
 
+def d2leaf(scenarios: list[str], hard: int, nodes: int, marks: list[int]) -> str:
+    """Does HiGHS find the conflicts by itself? Today's 24-leaf tree, its `hard` weakest leaves, each solved as the
+    step MIP the solver would run (one thread, the reference objective as cutoff, a node limit), with and without the
+    cut rows. Reports the leaf's bound as a distance below the reference at fixed node counts: work, not time."""
+    import time
+
+    from capopt.formulation import last_year_model
+    from capopt.parallel import _highs, ramp_up
+
+    out = ["| Scenario | Leaf | LP bound | " + " | ".join(f"{m} nodes | with cuts" for m in marks)
+           + " | Nodes at the end | with cuts | Simplex iterations | with cuts | CPU s | with cuts |",
+           "|" + "---|" * (9 + 2 * len(marks))]
+    for sc in scenarios:
+        inst, model, over, nbrs, _, _ = _conflicts(sc)
+        ref = float(json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
+                    ["evaluator_objective"])
+        gap = lambda v: (ref - v) / abs(ref)  # noqa: E731
+        cuts, _, z1 = _root_cuts(model, over, nbrs)
+        where = {c: (p, j) for p, cs in enumerate(model.start_cols) for j, c in enumerate(cs)}
+        steps = [last_year_model(inst, model.L, "step", "cumulative") for _ in range(2)]
+        assert all((a == b).all() for a, b in zip(model.options, steps[1].options))
+        for cut in cuts:  # pulse x_j = z_j - z_(j-1) in the step form; the last z is the constant 1
+            coef: dict[int, float] = defaultdict(float)
+            rhs = 1.0
+            for p, j in (where[int(c)] for c in cut):
+                zs = steps[1].start_cols[p]
+                if j < len(zs):
+                    coef[zs[j]] += 1.0
+                else:
+                    rhs -= 1.0
+                if j >= 1:
+                    coef[zs[j - 1]] -= 1.0
+            steps[1].builder.row(-1e300, rhs, list(coef), list(coef.values()))
+        h = _highs(steps[1], [], True, np.inf)
+        h.run()
+        zs1 = steps[1].user(h.getInfo().objective_function_value)
+        assert abs(zs1 - z1) <= 1e-9 * abs(z1), (zs1, z1)  # the rows say the same thing in both encodings
+        leaves, _ = ramp_up(model, 24, np.inf, 4)
+        for i, leaf in enumerate(leaves[:hard]):
+            cells = []
+            for m in steps:
+                h = _highs(m, leaf.splits, False, np.inf, 0, 1e-9)
+                h.setOptionValue("objective_bound", m.solver_units(ref))
+                h.setOptionValue("mip_max_nodes", int(nodes))
+                seen: dict[int, float] = {}
+
+                def tick(e, m=m, seen=seen):
+                    n = int(e.data_out.mip_node_count)
+                    for mark in marks:
+                        if n >= mark and mark not in seen:
+                            seen[mark] = m.user(e.data_out.mip_dual_bound)
+
+                h.cbMipInterrupt.subscribe(tick)
+                c0 = time.process_time()
+                h.run()
+                info = h.getInfo()
+                end = m.user(info.mip_dual_bound)
+                done = h.modelStatusToString(h.getModelStatus()) in ("Infeasible", "Optimal") or end >= ref
+                cells.append(([("closed" if done else "-") if mk not in seen else f"{gap(seen[mk]):.4%}" for mk in marks],
+                              f"{int(info.mip_node_count)}" + (" (closed)" if done else f", {gap(end):.4%}"),
+                              f"{int(info.simplex_iteration_count)}", f"{time.process_time() - c0:.0f}"))
+            a, b = cells
+            out.append(f"| {sc} | {i + 1} | {gap(leaf.bound):.4%} | " + " | ".join(f"{x} | {y}" for x, y in zip(a[0], b[0]))
+                       + f" | {a[1]} | {b[1]} | {a[2]} | {b[2]} | {a[3]} | {b[3]} |")
+            print(out[-1], file=sys.stderr, flush=True)
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     names = [a for a in sys.argv[2:] if not a.startswith("--") and a not in (_arg("--top", ""), _arg("--window", ""),
@@ -282,5 +360,8 @@ if __name__ == "__main__":
         print(d2(_arg("--scenarios", "s2000_P50").split(",")))
     elif cmd == "d2tree":
         print(d2tree(_arg("--scenarios", "cfadsds_P95").split(","), [int(n) for n in _arg("--leaves", "24,60,120").split(",")]))
+    elif cmd == "d2leaf":
+        print(d2leaf(_arg("--scenarios", "cfadsds_P95").split(","), int(_arg("--hard", "4")), int(_arg("--nodes", "3000")),
+                     [int(n) for n in _arg("--marks", "1,300,1000").split(",")]))
     else:
         print(__doc__)
