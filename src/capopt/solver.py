@@ -183,7 +183,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           primal_options: dict | None = None, lns_wait_incumbent: bool = False, lns_max_size: int = 45,
           root_extend: bool = False, best_first: bool = False, warm_triage: bool = False, cold_seed: bool = False,
           lns_merge: bool = False, lns_sub_gap: float = 0.0, lns_cross: int = 0,
-          lazy_rampup: float = 0.0,
+          lazy_rampup: float = 0.0, tree_pulse: bool = False,
           mega_first: int = 0, layer_cuts: int = 0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
@@ -211,6 +211,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     mega_first (E49): branch on the k largest projects first (parallel.solve_parallel); 0 = off.
     lns_max_size (E39): cap on the projects one LNS neighbourhood frees (45 before E39).
     lns_wait_incumbent (E39): on a cold start the LNS workers join the tree until the first schedule appears.
+    tree_pulse (E73): the tree's LPs (ramp-up, strong branching, re-splits, idle-time trees of other last years) are
+    solved on the pulse twin of the step model: the same bounds for a fraction of the LP work (parallel.pulse_twin).
     lazy_rampup (E72): with cold_seed, the tree is built only once the schedule is within this multiple of rel_gap
     of the root LP bound (see solve_parallel); 0 = at once.
     lns_cross (E71): LNS adds a crossover neighbourhood over the last `lns_cross` improving schedules (0 = off).
@@ -264,7 +266,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
             if L in tree_pruned or lp.get(L, np.inf) >= cut:
                 continue
             if L not in trees:
-                trees[L] = _LPTree(inst, L, encoding, balance)
+                trees[L] = _LPTree(inst, L, "pulse" if tree_pulse else encoding, balance)  # E73: LPs only
             tree = trees[L]
             tree.step(cut)
             if tree.closed:
@@ -344,7 +346,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                     incumbent=best_starts, t0=t0, slice_seconds=slice_seconds, leaf_cutoff=leaf_cutoff,
                     rel_gap=rel_gap, seed=seed, cutoff_after=0.0, sb_candidates=sb_candidates,
                     steal_after=steal_after, race_after=race_after, proof_options=proof_options,
-                    low_priority=low_priority_proofs, cancel=cancels[L], rc_fix=rc_fix, mega_first=mega_first, layer_cuts=layer_cuts)
+                    low_priority=low_priority_proofs, cancel=cancels[L], rc_fix=rc_fix, mega_first=mega_first,
+                    layer_cuts=layer_cuts, tree_pulse=tree_pulse)
             tpe.shutdown(wait=False)
             log.append(f"concurrent proofs started for L={early} at {time.time() - t0:.1f}s")
             others_idle = [L for L in others if L not in background]  # idle LP trees skip the ones being proven
@@ -363,7 +366,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            primal_options=primal_options, lns_wait_incumbent=lns_wait_incumbent,
                            lns_max_size=lns_max_size, root_extend=root_extend, cold_seed=cold_seed,
                            lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
-                           lns_cross=lns_cross, lazy_rampup=lazy_rampup)
+                           lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven
@@ -419,7 +422,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            incumbent=best_starts, t0=t0, slice_seconds=slice_seconds, leaf_cutoff=leaf_cutoff,
                            rel_gap=rel_gap, seed=seed, cutoff_after=0.0, sb_candidates=sb_candidates,
                            steal_after=steal_after, race_after=race_after, proof_options=proof_options,
-                           rc_fix=rc_fix, mega_first=mega_first, layer_cuts=layer_cuts)
+                           rc_fix=rc_fix, mega_first=mega_first, layer_cuts=layer_cuts, tree_pulse=tree_pulse)
         log.append(f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s")
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven

@@ -108,6 +108,20 @@ def _lp_solver(model: Model) -> highspy.Highs:
     return cached[0]
 
 
+def pulse_twin(model: Model, balance: str) -> Model:
+    """E73: `model` again in the pulse encoding, for the tree's LPs only. Both encodings describe the same schedules
+    and have the same LP relaxation (step z_j is the running sum of pulse x_j), and a decision (project, year, side)
+    means the same in either, so nodes and leaves pass between them unchanged. The pulse form has one row per project
+    and per year instead of one per start option: on the 233-project CPO models about 300 rows against 5,600-8,900,
+    and a strong-branching LP costs 4-7 times less CPU for the same bound (one thread, four scenarios). The MIPs in
+    the leaves and in LNS keep the step encoding, which HiGHS branches on better (exp01)."""
+    twin = last_year_model(model.inst, model.L, "pulse", balance)
+    twin.aux["twin"] = True  # workers solve its LPs on a pulse twin of their own (_sb_task)
+    if model.aux.get("priority"):
+        twin.aux["priority"] = model.aux["priority"]
+    return twin
+
+
 def _lp_node(model: Model, splits: list[Split]) -> Node | None:
     bc = split_bounds(model, splits)
     if bc is None:
@@ -177,7 +191,8 @@ def _branch(model: Model, node: Node, sb_candidates: int = 0, pool=None,
         results = [(_lp_node(model, node.splits + [(p, s, 0)]), _lp_node(model, node.splits + [(p, s, 1)]))
                    for p, s in cands]
     else:
-        results = [f.result() for f in [pool.submit(_sb_task, node.splits, p, s) for p, s in cands]]
+        twin = bool(model.aux.get("twin"))
+        results = [f.result() for f in [pool.submit(_sb_task, node.splits, p, s, twin) for p, s in cands]]
     return _sb_pick(node, results, cutoff)
 
 
@@ -293,7 +308,8 @@ def _ramp_up_batched(model: Model, n_leaves: int, cut: Callable[[], float], k: i
                 done.append(node)
             else:
                 batch.append(node)
-        futs = [[pool.submit(_sb_task, n.splits, p, s) for _, p, s in n.frac[:k]] for n in batch]
+        twin = bool(model.aux.get("twin"))
+        futs = [[pool.submit(_sb_task, n.splits, p, s, twin) for _, p, s in n.frac[:k]] for n in batch]
         for node, fl in zip(batch, futs):
             for child in _sb_pick(node, [f.result() for f in fl], cut()):
                 if child is None or child.bound >= cut():
@@ -332,7 +348,7 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
         model.aux["priority"] = set(priority)
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
               cuts_loaded=False, rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
-              primal_options=primal_options or {}, gbound=gbound, ring=ring)
+              primal_options=primal_options or {}, gbound=gbound, ring=ring, balance=balance)
 
 
 def _load_cuts() -> None:
@@ -346,10 +362,16 @@ def _load_cuts() -> None:
     _W["cuts_loaded"] = True
 
 
-def _sb_task(splits: list[Split], p: int, s: int) -> tuple[Node | None, Node | None]:
-    """E12: one strong-branching candidate's two child LPs, on a worker (same model and cuts as the master)."""
+def _sb_task(splits: list[Split], p: int, s: int, twin: bool = False) -> tuple[Node | None, Node | None]:
+    """E12: one strong-branching candidate's two child LPs, on a worker (same model and cuts as the master).
+    twin (E73): solve them on the worker's pulse twin of the model (built on first use; the master only asks for it
+    when no cut rows were shipped)."""
     _load_cuts()
     model: Model = _W["model"]
+    if twin:
+        if _W.get("twin") is None:
+            _W["twin"] = pulse_twin(model, _W["balance"])
+        model = _W["twin"]
     return _lp_node(model, splits + [(p, s, 0)]), _lp_node(model, splits + [(p, s, 1)])
 
 
@@ -697,7 +719,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    primal_options: dict | None = None, lns_wait_incumbent: bool = False,
                    lns_max_size: int = 45, root_extend: bool = False, mega_first: int = 0,
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
-                   lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0) -> ParallelResult:
+                   lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
+                   tree_pulse: bool = False) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -743,6 +766,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         longer slice instead of re-split: its children would only restart the same root work.
     lns_max_size (E39): the cap on the number of projects an LNS neighbourhood frees (sizes adapt between 12 and it).
     lns_wait_incumbent (E39): without an incumbent, the LNS workers join the tree until the first schedule appears.
+    tree_pulse (E73): solve the tree's LPs (ramp-up, strong branching, re-splits) on the pulse twin of a step model
+        (see pulse_twin): the same bounds for a fraction of the LP work. Ignored with the pulse encoding, and when
+        root cuts are in use (the cut rows are written for the model's own columns).
     lazy_rampup (E72): with cold_seed, hold the ramp-up back while the schedule is further than lazy_rampup x rel_gap
         from the root LP bound; until then the tree's workers run LNS too, in one-second turns. If the root bound alone
         certifies the schedule the tree is never built. The hold also ends when the schedule has not improved for 5 s.
@@ -784,6 +810,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     priority = mega_projects(inst, mega_first)
     if priority:  # E49: the tree branches on the largest projects first (lazy start-year enumeration, LP-pruned)
         model.aux["priority"] = set(priority)
+    lp_model = model  # the model the tree's LPs are solved on
+    if tree_pulse and encoding == "step" and not cut_rounds and not (layer_cuts and inst.layers is not None):
+        lp_model = pulse_twin(model, balance)
     log: list[str] = []
     ctx = mp.get_context("spawn")
     lock = ctx.Lock()
@@ -828,6 +857,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                                          ring))
     try:
         warm = [pool.submit(_noop) for _ in range(workers)]  # start spawning now; the master works meanwhile
+        ready: list[float] = []  # when each start-up task finished (about when the workers came up)
+        for f in warm:
+            f.add_done_callback(lambda _f: ready.append(time.time()))
         if quick_seconds > 0:
             from .solve import Trace
             from .solve import solve as highs_solve
@@ -897,7 +929,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         free = workers if (lns_late or lns_pending) else workers - lns_workers
         sb_pool = pool if free >= 2 else None  # never queue behind LNS tasks that run for minutes
         if sb_candidates < 0:  # E23 auto: 16 candidates when the root LP smears many projects (CFADS), else 4
-            root = _lp_node(model, [])
+            root = _lp_node(lp_model, [])
             n_frac = root.n_frac if root is not None else 0
             sb_candidates = 16 if n_frac > 15 else 4
             log.append(f"strong branching: {sb_candidates} candidates ({n_frac} fractional projects at the root)")
@@ -914,7 +946,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                            f"{time.time() - t0:.1f}s")
         root = None
         if seeded and (lns_sub_gap > 0 or lazy_rampup > 0):  # E70: LNS runs through the ramp-up: tell it the root
-            root = _lp_node(model, list(root_splits))          # bound now
+            root = _lp_node(lp_model, list(root_splits))       # bound now
             if root is not None:
                 gbound.value = root.bound
         if seeded and lazy_rampup > 0 and root is not None:  # E72: no tree until its bound is about to matter
@@ -946,11 +978,17 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             log.append(f"ramp-up held until {time.time() - t0:.1f}s: {n_turns} one-second LNS turns on the tree's "
                        f"workers, {wins} improvements; schedule "
                        f"{(best_val.value - root.bound) / abs(best_val.value):.2%} from the root bound")
-        leaves, pruned = ramp_up(model, n_leaves, tol if seeded else tol(), sb_candidates, sb_pool, width,
+        t_ramp = time.time()
+        leaves, pruned = ramp_up(lp_model, n_leaves, tol if seeded else tol(), sb_candidates, sb_pool, width,
                                  pruned_bounds, deadline=t0 + time_limit, root_splits=root_splits, root=root)
         if pruned_bounds:
             closed.append(min(pruned_bounds))
         log.append(f"ramp-up: {len(leaves)} leaves, {pruned} pruned, {time.time() - t0:.1f}s")
+        # where the time before the leaves went (the figure above counts from the start of the solve)
+        log.append(f"ramp-up phases: tree {time.time() - t_ramp:.2f}s from {t_ramp - t0:.2f}s"
+                   + (" (pulse LPs)" if lp_model is not model else "") + "; workers ready "
+                   + (f"{min(ready) - t0:.2f}-{max(ready) - t0:.2f}s" if len(ready) == workers
+                      else f"{len(ready)} of {workers} by the end"))
         if leaves:  # E70: the bound the LNS workers measure the remaining gap against (the main loop keeps it live)
             gbound.value = min(closed + [leaves[0].bound])
         if seeded and best_val.value < trace[-1][1]:  # LNS improved the seed while the ramp-up ran
@@ -1118,7 +1156,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                     root_extends += 1
                     continue
                 if (r["status"] == "Time limit reached" and sliced) or reopen:
-                    node = _lp_node(model, splits)
+                    node = _lp_node(lp_model, splits)
                     if node is None:
                         closed.append(np.inf); continue
                     nxt = sl * slice_growth if sl else None
@@ -1126,7 +1164,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                         # so it can never be stolen again (E27 audit: otherwise it can be restarted forever)
                         heapq.heappush(heap, (max(b, r["bound"]), seq, splits, np.inf)); seq += 1; continue
                     resplits += 1
-                    for child in _branch(model, node, sb_candidates, sb_pool, tol()):
+                    for child in _branch(lp_model, node, sb_candidates, sb_pool, tol()):
                         if child is not None:  # E1: a child keeps at least its parent's proven bound
                             heapq.heappush(heap, (max(child.bound, r["bound"]), seq, child.splits, nxt)); seq += 1
                 else:
