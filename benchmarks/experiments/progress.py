@@ -523,14 +523,23 @@ def screen(campaigns: list[str], base: str = "base") -> str:
     """Arms of a screen campaign against their base arm. Arm names are `<group>_<arm>` (e.g. p05_base, p05_seed): each
     group is compared with its own `<group>_<base>`. Per scenario: median seconds over seeds, an unproven run counting
     at its time limit. Per arm: shifted geometric mean over the scenarios it shares with the base, the ratio to the
-    base, the worst scenario ratio and how many scenarios got faster or slower by more than 10%."""
+    base, the worst scenario ratio and how many scenarios got faster or slower by more than 10%.
+    A scenario that some arm does not certify within the limit reads as the limit in every such arm, which hides any
+    difference there. For those scenarios a second table compares the schedules instead: the median distance from
+    the reference at the end of the run, and the median seconds until the schedule was within 2% of it."""
     runs: dict[str, dict[str, list[tuple[float, bool, bool]]]] = {}
+    tails: dict[str, dict[str, list[tuple[float, float]]]] = {}
     for c in campaigns:
         for _f, rec in _records(c):
             sc, arm = rec["label"].split("__")[:2]
             secs = float(rec["seconds"]) if rec.get("proven") else float(rec.get("time_limit") or rec["seconds"])
             runs.setdefault(arm, {}).setdefault(sc, []).append(
                 (secs, bool(rec.get("proven")), bool((rec.get("load") or {}).get("contended"))))
+            trace, ref_obj = rec.get("trace") or [], rec.get("reference_objective")
+            if trace and ref_obj:
+                off = [(t, (v - ref_obj) / abs(ref_obj)) for t, v in trace]
+                tails.setdefault(arm, {}).setdefault(sc, []).append(
+                    (min(g for _, g in off), next((t for t, g in off if g <= 0.02), math.inf)))
     med = {arm: {sc: statistics.median(v[0] for v in rs) for sc, rs in by.items()} for arm, by in runs.items()}
     out = []
 
@@ -566,6 +575,22 @@ def screen(campaigns: list[str], base: str = "base") -> str:
         out += ["| **shifted geo. mean** | " + " | ".join(geo) + " |", "| against base | " + " | ".join(ratio) + " |",
                 "| worst scenario (shifted) | " + " | ".join(worst) + " |",
                 "| faster / slower by over 10% | " + " | ".join(moved) + " |", ""]
+        capped = [sc for sc in scs if any(not r[1] for a in arms for r in runs[a].get(sc, []))]
+        if capped and all(a in tails for a in arms):
+            out += [f"**{group or 'arms'}, scenarios not always certified within the limit**: distance from the "
+                    "reference at the end of the run, and seconds until within 2% of it (medians over seeds; - = never)",
+                    "", "| Scenario | " + " | ".join(split(a)[1] for a in arms) + " |", "|" + "---|" * (len(arms) + 1)]
+            for sc in capped:
+                cells = []
+                for a in arms:
+                    rs = tails[a].get(sc)
+                    if not rs:
+                        cells.append("-")
+                        continue
+                    t2 = statistics.median(r[1] for r in rs)
+                    cells.append(f"{statistics.median(r[0] for r in rs):.2%}, " + ("-" if t2 == math.inf else f"{t2:.0f} s"))
+                out.append(f"| {sc} | " + " | ".join(cells) + " |")
+            out.append("")
     n = sum(len(rs) for by in runs.values() for rs in by.values())
     bad = sum(r[2] for by in runs.values() for rs in by.values() for r in rs)
     return "\n".join(out + [f"{n} runs, {bad} load-contended (marked *)."])
