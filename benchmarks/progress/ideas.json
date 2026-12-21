@@ -110,6 +110,48 @@
    "updated": "2026-12-21"
   },
   {
+   "id": "P7", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "R1", "experiment": "E79",
+   "title": "LP dives on the pulse twin for the first schedule",
+   "hypothesis": "With the cheap pulse LP, fixing the largest split project and re-solving until nothing is split gives a schedule near 1% off in seconds, before any tree exists.",
+   "change": "`lp_dive.py`. Next: an opt-in stage in `solve` where the first free workers each run a different dive, LNS starts from the best, and the tree starts only if the certificate is still open.",
+   "assumptions": "Several dives side by side cost little more wall time than one; LNS improves a dive's schedule as fast as a leaf's.",
+   "drop_rule": "Timed screen: under 5% gain on the shifted geometric mean, or a scenario more than 20% slower.",
+   "result": "One core, 12 scenarios, 8 dives each: the best is within 1% of the root LP bound on 8 of 12 (0.11-0.93%), 1.2-3.5% on the s1500 and s1750 ones; 0.4-6.1 CPU s for the best dive. Stored 20-worker runs need 8.5-62.5 s for the same quality, or stop before reaching it. Not timed.",
+   "counter_example": "Single dives are erratic: 0.01% to 46% off.",
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "D6", "lane": "D", "status": "open", "tier": 1, "option": null, "parent": null, "experiment": null,
+   "title": "One strengthened Dantzig-Wolfe cut per block of years",
+   "hypothesis": "The October block cut closed 54.5% of the root gap without shrinking the tree because it was a single objective cut (dual degeneracy, arXiv 2301.13149); one strengthened cut per block avoids that.",
+   "change": "Blocks for years 4-16 and 20-30, one cut each, coefficients strengthened; fixed leaves with and without.",
+   "assumptions": "Two large blocks can be solved in parallel within the ramp-up's time; the paper's own cut generation took 643-793 s.",
+   "drop_rule": "Under 20% less leaf work (nodes and simplex iterations) on fixed leaves.",
+   "result": "Not started. Published: 23 of 30 hard temporal knapsacks against 19 for Gurobi, cut generation not counted.",
+   "counter_example": null,
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "D7", "lane": "D", "status": "dropped", "tier": 0, "option": null, "parent": null, "experiment": "E80",
+   "title": "Dominated pairs of starts (pruning moves)",
+   "hypothesis": "Two starts that another pair beats whatever the rest does can be cut off, thinning the near-optimal plateau.",
+   "change": "`dominance.py`: violated dominance cuts at the root LP and in the leaves of a 40-leaf tree.",
+   "assumptions": "Swaps that spend no more in any year and gain PV are common.",
+   "drop_rule": "No bound movement even with holding cash free (an invalid, generous assumption).",
+   "result": "0.0% of the root gap on 3 scenarios; 0 of 80 leaves on 2 scenarios hold a dominated pair.",
+   "counter_example": "Funding is too tight; and a valid dominated pair can never be in a root LP optimum.",
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "X-cuopt", "lane": "P", "status": "parked", "tier": 0, "option": null, "parent": null, "experiment": null,
+   "title": "NVIDIA cuOpt as a GPU source of early schedules",
+   "hypothesis": "It leads the open solvers on early solution quality (MIPfeas, Nov 2026).",
+   "change": "", "assumptions": "", "drop_rule": "",
+   "result": "Not tried. Needs WSL2 and a new dependency (the user's call); MIP is beta, proofs are weak, no way to import a schedule found. P7 fills the same gap without it.",
+   "counter_example": null,
+   "updated": "2026-12-22"
+  },
+  {
    "id": "P6", "lane": "P", "status": "dropped", "tier": 1, "option": null, "parent": null, "experiment": "E78",
    "title": "Choose LNS neighbourhoods by gain per second, or drop the slow big kind",
    "hypothesis": "The adaptive weights reward a win however long it took; the big kind (three times the time limit) takes about two thirds of the LNS time on s1750_P95 for a third of the wins.",

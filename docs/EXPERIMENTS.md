@@ -1760,3 +1760,44 @@ LNS picks among five kinds of neighbourhood with adaptive weights (E20): a win s
   * Choosing by gain per second cannot learn either: a simulated worker makes about 10 sub-MIPs in 20 s. Dropping the big kind helps one scenario and hurts another, inside the seed scatter (the two base seeds of s1750_P95 read 7.0 and 18.0 s).
   * **Early stopping is the only policy that moves all three scenarios**, here as in E70, and on top of it both changes are neutral or worse: once a sub-MIP stops at a share of the remaining gap, the big kind's long limit no longer binds.
 * **Verdict**: both dropped (registry P6). What stays: the solver now logs the gain per kind (`lns kinds (tries/wins/s/gain in bp)`), so the timed screen will show gain per second by kind from real 20-worker runs; and the note that per-worker adaptation has too few samples to matter in a 10-30 s solve, so if the kind mix or the starting size is to change it has to be by fixed setting, tested at tier 2.
+
+### E79: diving down the pulse LP for the first schedule (tier 1, one core)
+
+A cold solve has no schedule until the ramp-up ends and a leaf MIP returns one (3.8-9.5 s), and that first schedule is 6% to 440% off (E74). E73 made one LP cheap enough to ask a question the step model could not: solve the root LP on the pulse twin, fix the largest project that is still split between start years, solve again from the last basis, and repeat until nothing is split. The end point is a whole schedule. `benchmarks/experiments/lp_dive.py`; two rules, 4 dives each (dives 2-4 take another option at one early depth):
+
+* `round`: fix the project at the start year with the most LP weight (one LP per step).
+* `lead`: solve the LP for each of its up to 4 heaviest start years and keep the best bound (2-3 LPs per step).
+
+* **Evidence type**: CPU seconds of one idle-priority process while a timed screen held the machine, and exact objectives. Not a timed screen. All 96 schedules are feasible and the referee script returns the same objective to the last digit.
+
+| Scenario | Root LP bound below the reference | First schedule in stored runs: at, off by | Best of 8 dives: off by | Above the root bound | CPU s of that dive | Stored runs reach that quality at |
+|---|---|---|---|---|---|---|
+| s1500_P50 | 0.55% | 9.1 s, 397% (1 run) | 1.86% | 2.45% | 4.9 | 24.6 s (1 run) |
+| s1500_P50high | - | - | - | 3.45% | 1.5 | - |
+| s1750_P50 | 0.63% | 7.2 s, 339% | 0.54% | 1.17% | 4.1 | 40.8 s |
+| s1750_P95 | 0.61% | 9.5 s, 439% | 1.53% | 2.17% | 1.8 | 62.5 s |
+| s2000_P50 | 0.58% | 5.4 s, 169% | 0.35% | **0.93%** | 0.6 | never (stop sooner) |
+| s2000_P50high | 0.57% | 5.4 s, 199% | 0.31% | **0.89%** | 0.4 | never |
+| cfads_P50 | 0.10% | 3.8 s, 6% | 0.01% | **0.11%** | 2.1 | never |
+| cfads_P95 | 0.09% | 5.0 s, 133% | 0.58% | **0.67%** | 1.8 | 8.5 s |
+| cfadsds_P50 | 0.14% | 9.4 s, 150% | 0.05% | **0.19%** | 6.0 | never |
+| cfadsds_P50high | 0.14% | 9.3 s, 126% | 0.05% | **0.20%** | 4.2 | never |
+| cfadsds_P95 | 0.25% | 8.2 s, 14% | 0.52% | **0.77%** | 6.1 | 16.7 s |
+| cfadsds_P95high | 0.25% | 8.2 s, 12% | 0.34% | **0.59%** | 5.8 | 41.2 s |
+
+(Stored runs: the final presets table, 6 cold runs per scenario, wall seconds with 20 workers, median. "Never": most runs certified their 0.5% or 1% target and stopped before reaching it.)
+
+* **On 8 of 12 scenarios the best dive is within 1% of the root LP bound of this last year (bold), so the tree would not be needed for a 1% certificate there**, once the other last years are screened as the presets already do. The s1500 and s1750 scenarios are not there, but start 1.2-3.5% above the bound instead of hundreds of percent.
+* The first `lead` dive alone is within 1% of the bound on 5 of 12, the first `round` dive on 4. Neither rule is reliable alone: single dives range from 0.01% to 46% off, so the use is several different dives side by side.
+* A third rule, strong diving over the 4 best projects by bound, was tried on s2000_P50 only: it fixes the small projects first and leaves the big ones to the end (52 times the iterations of `round`, 12.7% off). Dropped.
+* **Why it was missed.** October's notes say LP rounding is infeasible for cash (true of rounding once) and that HiGHS's root needs 10 s and more on s1750. A dive re-solves after every fixing, so the LP moves the other projects to make room.
+* **Caveats.** CPU seconds on one core are not wall seconds with 20 workers: starting workers, building the model and memory contention come on top. The tables pick the best of 8, which is fair only if 8 run at once. One rule was chosen after seeing one scenario; nothing was tuned on the other eleven.
+* **Next**: an opt-in `lp_dive` for `solve`: the first free workers dive (each a different rule and discrepancy), the best schedule becomes the incumbent, LNS starts from it, the tree starts only if the certificate is still open. Then the timed screen decides. This replaces P1's millisecond seed (8-34% off), whose timed arms show no clear gain so far (screen still running).
+
+### E80: dominated pairs of starts (tier 0): dropped
+
+"Pruning moves" (Fischetti and Salvagnin 2010) cut off a partial choice when another choice is at least as good whatever the rest does; on hard single knapsacks they report 1-2 orders of magnitude, on MIPLIB almost nothing. Here: (p at s, q at t) is dominated if some (p at s', q at t') never has more cumulative spend and gains more PV than the extra cash could cost. `benchmarks/experiments/dominance.py`, with three assumptions on that cost, the most generous being free (not valid, an upper estimate).
+
+* Root LP of s2000_P50, cfadsds_P95 and s1750_P95: 0, 0 and 3 dominated pairs with holding cash free, 0 everywhere with the valid cost; the cuts close 0.0% of the root gap. For valid pairs that is a theorem: an LP optimum holding a dominated pair could be improved by moving weight to the better one.
+* Branching can forbid the better pair, so the leaves were checked too: 0 of 40 leaves on s2000_P50 and 0 of 40 on cfadsds_P95, even with holding cash free.
+* **Verdict**: dropped. Funding is so tight that a swap that spends no more in any year and gains PV hardly exists. Exchanges of three or more projects were not tested.
