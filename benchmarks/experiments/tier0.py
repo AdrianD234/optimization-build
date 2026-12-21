@@ -2,6 +2,7 @@
 
     python benchmarks/experiments/tier0.py p2 <campaign> [<campaign> ...] [--top 45] [--window 5]
     python benchmarks/experiments/tier0.py d2 [--scenarios s2000_P50,cfadsds_P95]
+    python benchmarks/experiments/tier0.py d2tree [--scenarios cfadsds_P95] [--leaves 24,60,120]
 
 p2 (GRAND_PLAN lane P): do the projects whose start moved in the recent improving schedules keep moving? Each stored
     cold run's trace holds the full schedule at every improvement. The trace is frozen at three points (the third
@@ -17,8 +18,11 @@ d2 (lane D): a census of start pairs that cannot both be chosen. For two project
     allowed start), exceeds the funding to t. With non-negative spend a later start never spends more by any year, so
     this single-row bound is exact, and it is the bound a solver's probing already uses on one row. The census counts
     conflicting pairs and, for the question whether anything lies beyond single rows, the triangles of pairwise
-    conflicting starts of three projects that no single year explains (not all three fit, pairwise, in different
-    years only): those would give a clique cut that no row implies.
+    conflicting starts of three projects that no single year explains (each pair is witnessed, but never all three
+    in the same year): those would give a clique cut that no row implies. It then counts the pair and triangle cuts
+    that the root LP's solution violates, since only those could tighten the bound.
+d2tree (tier 1, LPs only): the same cuts added to the root, checked against the stored schedules, and the bound of the
+    strong-branching LP tree with and without them. Shadow mode: nothing here enters the solver.
 
 Both read private/cpo (real data, gitignored) and print aggregates.
 """
@@ -127,90 +131,156 @@ def p2(campaigns: list[str], top: int = 45, window: int = 5) -> str:
     return "\n".join(out)
 
 
-def d2(scenarios: list[str]) -> str:
+def _conflicts(sc: str):
+    """The pulse model of the smallest last year, and per project pair the (option, option, year) conflicts."""
     from capopt import instance as I
     from capopt.formulation import last_year_model
 
+    inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+    L = inst.min_last_year()
+    model = last_year_model(inst, L, "pulse", "cumulative")
+    T = L + 1
+    cumF = np.cumsum(inst.F.astype(float))[:T]
+    cum = []  # cum[p][j, t]: project p's spend up to year t when it starts at its j-th option of this model
+    for p, opts in enumerate(model.options):
+        m = np.zeros((len(opts), T))
+        sp = np.asarray(inst.spend[p], dtype=float)
+        for j, s in enumerate(opts):
+            row = np.zeros(T)
+            e = min(T, int(s) + len(sp))
+            row[int(s):e] = sp[:e - int(s)]
+            m[j] = np.cumsum(row)
+        cum.append(m)
+    least = np.array([m.min(axis=0) for m in cum])  # the latest start: pointwise least (non-negative spend)
+    slack = cumF - least.sum(axis=0)                # room left in each year when everyone starts as late as allowed
+    extra = [m - least[p] for p, m in enumerate(cum)]  # what an option adds over its project's least
+    tol = 1e-9 * max(1.0, float(np.abs(cumF).max()))
+    dead = sum(int((e > slack + tol).any(axis=1).sum()) for e in extra)  # options no schedule can use
+    over: dict[tuple[int, int], np.ndarray] = {}
+    total_pairs = 0
+    for p in range(inst.n):
+        for q in range(p + 1, inst.n):
+            total_pairs += len(extra[p]) * len(extra[q])
+            if (extra[p].max(axis=0) + extra[q].max(axis=0) <= slack + tol).all():
+                continue  # even their costliest options fit together in every year
+            o = extra[p][:, None, :] + extra[q][None, :, :] > slack + tol
+            if o.any():
+                over[(p, q)] = o
+    nbrs: dict[int, set[int]] = defaultdict(set)
+    for p, q in over:
+        nbrs[p].add(q)
+    return inst, model, over, nbrs, dead, total_pairs
+
+
+def _triangles(over, nbrs):
+    """(a, b, c, hit, one_year) per project triple with all three pairs in conflict somewhere: hit[j, k, m] marks one
+    option each, pairwise in conflict; one_year marks those a single year (one funding row) explains."""
+    for (a, b), o_ab in over.items():
+        for c in sorted(nbrs[a] & nbrs[b]):
+            o_ac, o_bc = over[(a, c)], over[(b, c)]
+            hit = o_ab.any(2)[:, :, None] & o_ac.any(2)[:, None, :] & o_bc.any(2)[None, :, :]
+            if hit.any():
+                yield a, b, c, hit, (o_ab[:, :, None, :] & o_ac[:, None, :, :] & o_bc[None, :, :, :]).any(axis=3)
+
+
+def violated_cuts(model, over, nbrs, x: np.ndarray) -> list[list[int]]:
+    """Column sets of the conflict cuts (sum of the columns <= 1) that the LP point x violates."""
+    cols, cuts = model.start_cols, []
+    for (p, q), o in over.items():
+        v = x[cols[p]][:, None] + x[cols[q]][None, :] - 1.0
+        cuts += [[cols[p][j], cols[q][k]] for j, k in zip(*np.nonzero(o.any(2) & (v > 1e-6)))]
+    for a, b, c, hit, _ in _triangles(over, nbrs):
+        v = x[cols[a]][:, None, None] + x[cols[b]][None, :, None] + x[cols[c]][None, None, :] - 1.0
+        cuts += [[cols[a][j], cols[b][k], cols[c][m]] for j, k, m in zip(*np.nonzero(hit & (v > 1e-6)))]
+    return cuts
+
+
+def d2(scenarios: list[str]) -> str:
+    from capopt.parallel import _highs
+
     out = ["Pairs of starts that cannot both be chosen (single-year funding conflicts, exact with non-negative spend), "
-           "and triangles of pairwise conflicts that no single year explains.", "",
-           "| Scenario | Last year | Projects | Start options | Options no schedule can use | Conflicting pairs of options | "
-           "Share of all pairs | Project pairs involved | Triangles beyond one row |", "|" + "---|" * 9]
+           "triangles of pairwise conflicts that no single year explains, and how many of those cuts the root LP violates.",
+           "", "| Scenario | Last year | Start options | Options no schedule can use | Conflicting pairs of options | "
+           "Of all pairs | Project pairs involved | Triangles beyond one row | Cuts the root LP violates |",
+           "|" + "---|" * 9]
     for sc in scenarios:
-        inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
-        L = inst.min_last_year()
-        model = last_year_model(inst, L, "pulse", "cumulative")
-        T = L + 1
-        cumF = np.cumsum(inst.F.astype(float))[:T]
-        # cum[p][j, t]: project p's spend up to year t when it starts at its j-th option of this last year's model
-        cum = []
-        for p, opts in enumerate(model.options):
-            m = np.zeros((len(opts), T))
-            sp = np.asarray(inst.spend[p], dtype=float)
-            for j, s in enumerate(opts):
-                row = np.zeros(T)
-                e = min(T, int(s) + len(sp))
-                row[int(s):e] = sp[:e - int(s)]
-                m[j] = np.cumsum(row)
-            cum.append(m)
-        least = np.array([m.min(axis=0) for m in cum])  # the latest start: pointwise least (non-negative spend)
-        slack = cumF - least.sum(axis=0)                # room left in each year when everyone starts as late as allowed
-        extra = [m - least[p] for p, m in enumerate(cum)]  # what an option adds over its project's least
-        tol = 1e-9 * max(1.0, float(np.abs(cumF).max()))
-        dead = sum(int(((e > slack + tol).any(axis=1)).sum()) for e in extra)  # singleton conflicts: unusable options
-        n_opts = sum(len(o) for o in model.options)
-        pairs = proj_pairs = 0
-        total_pairs = 0
-        witness: dict[tuple[int, int, int, int], np.ndarray] = {}  # conflicting (p, j, q, k) -> years that witness it
-        alive = [~(e > slack + tol).any(axis=1) for e in extra]
-        for p in range(inst.n):
-            ep = extra[p][alive[p]]
-            jp = np.nonzero(alive[p])[0]
-            for q in range(p + 1, inst.n):
-                eq = extra[q][alive[q]]
-                total_pairs += len(ep) * len(eq)
-                if not len(ep) or not len(eq) or (ep.max(axis=0) + eq.max(axis=0) <= slack + tol).all():
-                    continue  # even their costliest options fit together in every year
-                over = ep[:, None, :] + eq[None, :, :] > slack + tol  # (j, k, t)
-                hit = over.any(axis=2)
-                if hit.any():
-                    proj_pairs += 1
-                    pairs += int(hit.sum())
-                    kq = np.nonzero(alive[q])[0]
-                    for a, b in zip(*np.nonzero(hit)):
-                        witness[(p, int(jp[a]), q, int(kq[b]))] = np.nonzero(over[a, b])[0]
-        # triangles: three options of three projects, pairwise in conflict, with no year in which all three conflicts
-        # hold at once in pairs... a single row explains the triangle only if one year witnesses every pair
-        by_pair: dict[tuple[int, int], dict[tuple[int, int], np.ndarray]] = defaultdict(dict)
-        for (p, j, q, k), yrs in witness.items():
-            by_pair[(p, q)][(j, k)] = yrs
-        tri = 0
-        projs = sorted({p for p, _ in by_pair} | {q for _, q in by_pair})
-        for a_i, a in enumerate(projs):
-            for b in projs[a_i + 1:]:
-                if (a, b) not in by_pair:
+        inst, model, over, nbrs, dead, total_pairs = _conflicts(sc)
+        pairs = sum(int(o.any(axis=2).sum()) for o in over.values())
+        tri = sum(int((hit & ~one).sum()) for _, _, _, hit, one in _triangles(over, nbrs))
+        h = _highs(model, [], True, np.inf)
+        h.run()
+        cuts = violated_cuts(model, over, nbrs, np.asarray(h.getSolution().col_value))
+        out.append(f"| {sc} | {model.L} | {sum(len(o) for o in model.options)} | {dead} | {pairs} | "
+                   f"{pairs / max(1, total_pairs):.4%} | {len(over)} | {tri} | {len(cuts)} |")
+    return "\n".join(out)
+
+
+def d2tree(scenarios: list[str], sizes: list[int]) -> str:
+    """Do the conflict cuts move the bound? Separate them at the root LP until none is violated, check them against
+    every stored schedule that lies in this model, then grow the strong-branching LP tree (4 candidates) with and
+    without the cut rows and compare the global bound (the worst leaf) as a distance below the reference."""
+    import time
+
+    from capopt.formulation import last_year_model
+    from capopt.parallel import _highs, ramp_up
+
+    out = ["| Scenario | Cuts | Stored schedules checked / violating | Root gap | with cuts | "
+           + " | ".join(f"{n} leaves | with cuts" for n in sizes) + " | LP seconds without / with |",
+           "|" + "---|" * (6 + 2 * len(sizes))]
+    for sc in scenarios:
+        inst, model, over, nbrs, _, _ = _conflicts(sc)
+        ref = float(json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
+                    ["evaluator_objective"])
+        gap = lambda v: (ref - v) / abs(ref)  # noqa: E731
+        h = _highs(model, [], True, np.inf)
+        h.run()
+        z0 = model.user(h.getInfo().objective_function_value)
+        cuts: list[list[int]] = []
+        for _ in range(20):
+            new = violated_cuts(model, over, nbrs, np.asarray(h.getSolution().col_value))
+            if not new:
+                break
+            for c in new:
+                h.addRow(-np.inf, 1.0, len(c), np.array(c, dtype=np.int32), np.ones(len(c)))
+            cuts += new
+            h.run()
+        z1 = model.user(h.getInfo().objective_function_value)
+        col_of = {(p, int(o)): c for p, (opts, cs) in enumerate(zip(model.options, model.start_cols)) for o, c in zip(opts, cs)}
+        checked = bad = 0
+        for tf in (CPO / "results").glob(f"*/*{sc}__*.trace.jsonl"):
+            for line in tf.read_text(encoding="utf-8").splitlines():
+                if '"starts"' not in line:
                     continue
-                for c in projs:
-                    if c <= b or (a, c) not in by_pair or (b, c) not in by_pair:
-                        continue
-                    for (j, k), y_ab in by_pair[(a, b)].items():
-                        for (j2, m), y_ac in by_pair[(a, c)].items():
-                            if j2 != j:
-                                continue
-                            y_bc = by_pair[(b, c)].get((k, m))
-                            if y_bc is not None and not (set(y_ab) & set(y_ac) & set(y_bc)):
-                                tri += 1
-        out.append(f"| {sc} | {L} | {inst.n} | {n_opts} | {dead} | {pairs} | "
-                   f"{pairs / max(1, total_pairs):.2%} | {proj_pairs} | {tri} |")
+                st = json.loads(line)["starts"]
+                if len(st) != inst.n or any((p, int(v)) not in col_of for p, v in enumerate(st)):
+                    continue  # a schedule that ends after this last year is not in this model
+                chosen = {col_of[(p, int(v))] for p, v in enumerate(st)}
+                checked += 1
+                bad += any(sum(int(c) in chosen for c in cut) > 1 for cut in cuts)
+        cells, secs = [], [0.0, 0.0]
+        for n in sizes:
+            for k, with_cuts in enumerate((False, True)):
+                m = last_year_model(inst, model.L, "pulse", "cumulative")
+                for c in cuts if with_cuts else []:
+                    m.builder.row(-1e300, 1.0, [int(v) for v in c], [1.0] * len(c))
+                c0 = time.process_time()
+                leaves, _ = ramp_up(m, n, np.inf, 4)
+                secs[k] += time.process_time() - c0
+                cells.append(f"{gap(leaves[0].bound):.4%}")
+        out.append(f"| {sc} | {len(cuts)} | {checked} / {bad} | {gap(z0):.4%} | {gap(z1):.4%} | " + " | ".join(cells)
+                   + f" | {secs[0]:.0f} / {secs[1]:.0f} |")
     return "\n".join(out)
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     names = [a for a in sys.argv[2:] if not a.startswith("--") and a not in (_arg("--top", ""), _arg("--window", ""),
-                                                                           _arg("--scenarios", ""))]
+                                                                           _arg("--scenarios", ""), _arg("--leaves", ""))]
     if cmd == "p2":
         print(p2(names, int(_arg("--top", "45")), int(_arg("--window", "5"))))
     elif cmd == "d2":
         print(d2(_arg("--scenarios", "s2000_P50").split(",")))
+    elif cmd == "d2tree":
+        print(d2tree(_arg("--scenarios", "cfadsds_P95").split(","), [int(n) for n in _arg("--leaves", "24,60,120").split(",")]))
     else:
         print(__doc__)

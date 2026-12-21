@@ -113,8 +113,9 @@ def pulse_twin(model: Model, balance: str) -> Model:
     and have the same LP relaxation (step z_j is the running sum of pulse x_j), and a decision (project, year, side)
     means the same in either, so nodes and leaves pass between them unchanged. The pulse form has one row per project
     and per year instead of one per start option: on the 233-project CPO models about 300 rows against 5,600-8,900,
-    and a strong-branching LP costs 4-7 times less CPU for the same bound (one thread, four scenarios). The MIPs in
-    the leaves and in LNS keep the step encoding, which HiGHS branches on better (exp01)."""
+    and the ramp-up's LPs cost 3.7-7.7 times less CPU for the same root bound (one thread, 12 scenarios; the tree can
+    differ where candidates tie). The MIPs in the leaves and in LNS keep the step encoding, which HiGHS branches on
+    better (exp01)."""
     twin = last_year_model(model.inst, model.L, "pulse", balance)
     twin.aux["twin"] = True  # workers solve its LPs on a pulse twin of their own (_sb_task)
     if model.aux.get("priority"):
