@@ -1719,3 +1719,24 @@ A tree worker's LP solver holds the basis of the last LP that worker solved. In 
 * **In the solver**: option `tree_basis`, off by default. A node carries its optimal basis as the list of basic variables plus the nonbasic columns and rows at their upper bound: 2 kB on the pulse model, 0.04 ms to pack and 0.3-0.4 ms to unpack, against 25-45 ms for the LP it starts. Reading HiGHS' full status vectors through highspy would cost 1.6-2.5 ms a basis. A basis made before the model gained rows is ignored. A wrong entry can cost iterations, never the bound: the LP is solved to optimality from any start.
 * **Tests**: a packed basis re-solves its own LP in zero iterations (step and pulse); children from the parent's basis have the cold bounds for less than half the iterations; a worker starts from the basis it is sent and returns the children's; pooled solves match brute force and keep the certificate honest (CI).
 * **Not yet known: the wall time**, for the same reason as E73. On the replay's makespan the tree phase would go from 4.2-15.3 CPU seconds to 0.5-1.2, but those are CPU seconds on a loaded machine and the stored 20-worker ramp-ups end at 3.0-8.3 s including start-up. `e73_screen` now has arms `p05_pulsebasis` and `p1_pulsebasis` (162 runs).
+
+### E77: the MIPs stay in the step encoding (tier 1, one core)
+
+If the pulse form makes the tree's LPs five times cheaper (E73), does it also speed up the MIPs? The step encoding was chosen for them on the 100-project pack instances (exp01) and never checked on the 233-project models. `sub_encoding.py`: from the first stored schedule within 2% and within 0.5% of the reference, six neighbourhoods each (random subsets of 45 projects and time windows), solved by HiGHS in both encodings as LNS does it, up to 10 s. Gains in basis points of the reference objective, summed over the six.
+
+* **Evidence type**: CPU seconds and gains on one core, 12 sub-MIPs per scenario, one seed. Enough to rule out a large effect, not to measure a small one.
+
+| Scenario | Schedule is off by | Encoding | Solved of 6 | CPU s | Gain at the end | Gain by 1 s | Gain by 3 s (the solver's limit) |
+|---|---|---|---|---|---|---|---|
+| s2000_P50 | 2% | step | 4 | 28 | 82.5 | 44.4 | 49.2 |
+| s2000_P50 | 2% | pulse | 4 | 27 | 81.6 | 21.4 | 62.4 |
+| s2000_P50 | 0.5% | step | 4 | 35 | 9.7 | 3.6 | 9.1 |
+| s2000_P50 | 0.5% | pulse | 4 | 32 | 9.7 | 2.6 | 9.3 |
+| s1750_P95 | 2% | step | 2 | 34 | 69.1 | 0.6 | 52.2 |
+| s1750_P95 | 2% | pulse | 2 | 34 | 43.1 | 0.6 | 9.3 |
+| s1750_P95 | 0.5% | step | 2 | 36 | 18.8 | 3.2 | 17.9 |
+| s1750_P95 | 0.5% | pulse | 2 | 37 | 18.2 | 3.2 | 12.0 |
+
+* **No gain from pulse, and a loss on s1750_P95** (within the 3 s limit: 9 against 52 basis points at 2% off, 12 against 18 at 0.5%). With all but 45 projects fixed, presolve removes most of the step model's rows, so the LP advantage is gone, and HiGHS branches better on the step variables (pulse runs more nodes for fewer iterations each on s2000_P50). The pulse form is for the tree's LPs only.
+* **A side observation that E78 follows up**: on s1750_P95 a 45-project sub-MIP yields almost nothing in its first CPU-second and does not finish in 10 s, while the 12-15-project windows finish in 0.1-0.3 s with 0.6-3.2 basis points each. Per second, the small ones are worth several times the large ones there.
+* **Verdict**: dropped (registry R4).

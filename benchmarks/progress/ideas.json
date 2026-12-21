@@ -99,6 +99,17 @@
    "updated": "2026-12-21"
   },
   {
+   "id": "R4", "lane": "P", "status": "dropped", "tier": 1, "option": null, "parent": "R1", "experiment": "E77",
+   "title": "Pulse encoding for the MIPs too",
+   "hypothesis": "The pulse form makes LPs five times cheaper (E73), so leaf and LNS MIPs might gain as well; step was chosen on 100-project instances (exp01).",
+   "change": "`sub_encoding.py`: the same LNS sub-MIPs in both encodings, one core.",
+   "assumptions": "The LP advantage survives presolve when most projects are fixed.",
+   "drop_rule": "No more gain within the 3 s sub-MIP limit on either scenario.",
+   "result": "12 sub-MIPs per scenario, one seed. s2000_P50: equal (gain by 3 s 62 against 49 bp at 2% off, 9.3 against 9.1 at 0.5%; same CPU). s1750_P95: pulse worse (9 against 52 bp at 2%, 12 against 18 at 0.5%).",
+   "counter_example": "With 45 free projects presolve removes most of the step rows, and HiGHS branches better on the step variables.",
+   "updated": "2026-12-21"
+  },
+  {
    "id": "P2", "lane": "P", "status": "dropped", "tier": 0, "option": null, "parent": null, "experiment": "E74",
    "title": "Search where the schedule is still changing",
    "hypothesis": "Projects whose start moved across the recent improving schedules are the ones that will move again.",
