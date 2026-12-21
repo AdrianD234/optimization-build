@@ -1740,3 +1740,23 @@ If the pulse form makes the tree's LPs five times cheaper (E73), does it also sp
 * **No gain from pulse, and a loss on s1750_P95** (within the 3 s limit: 9 against 52 basis points at 2% off, 12 against 18 at 0.5%). With all but 45 projects fixed, presolve removes most of the step model's rows, so the LP advantage is gone, and HiGHS branches better on the step variables (pulse runs more nodes for fewer iterations each on s2000_P50). The pulse form is for the tree's LPs only.
 * **A side observation that E78 follows up**: on s1750_P95 a 45-project sub-MIP yields almost nothing in its first CPU-second and does not finish in 10 s, while the 12-15-project windows finish in 0.1-0.3 s with 0.6-3.2 basis points each. Per second, the small ones are worth several times the large ones there.
 * **Verdict**: dropped (registry R4).
+
+### E78: which neighbourhoods LNS spends its time on (tier 0 and one-core simulation)
+
+LNS picks among five kinds of neighbourhood with adaptive weights (E20): a win scores 10 however long the sub-MIP ran. The "big" kind (big projects plus a random set, E13) has three times the time limit of the others.
+
+* **Stored 20-worker runs (tier 0)**: in the cold 1% runs a worker makes 3 to 11 sub-MIPs before the solve ends (31-129 in total over 12 workers, s1750_P95 aside). With five kinds the weights hardly move in that time, so the choice is close to uniform, and the same goes for the neighbourhood size, which starts at 25 and moves by 2 or 3 per sub-MIP. On s1750_P95, which runs to the 300 s limit, the big kind takes 61% of the LNS time for 21% of the wins.
+* **One-core simulation of the race** (`lns_sim.py`, 12 virtual workers, 20 virtual seconds from a stored schedule 2% off, two seeds, three scenarios). **Evidence type: direction only**: the simulator has no tree, and it understates the real solver (E74).
+  * In the base policy the big kind takes 42-51% of the CPU for 26-33% of the gain: 0.8-1.7 basis points per CPU-second against 2.8-5.4 for the best kind (the cash hot spot) on each scenario.
+  * Neither remedy helps. Seconds until the schedule is within 1% of the reference, median of two seeds (rate: one seed):
+
+| Scenario | Base | Choose by gain per second | No big kind | Early stopping (E70) | Early stopping, by gain per second | Early stopping, no big kind |
+|---|---|---|---|---|---|---|
+| cfadsds_P95 | 15.4 | 17.4 | 14.3 | 6.0 | 3.0 | 4.4 |
+| s1750_P95 | 12.5 | 5.5 | 5.3 | 3.0 | 5.2 | 3.9 |
+| s2000_P50 | 5.7 | 8.0 | 8.2 | 1.5 | 3.1 | 5.4 |
+| Distance from the reference after 20 s (mean) | 0.69% | 0.66% | 0.64% | 0.46% | 0.54% | 0.53% |
+
+  * Choosing by gain per second cannot learn either: a simulated worker makes about 10 sub-MIPs in 20 s. Dropping the big kind helps one scenario and hurts another, inside the seed scatter (the two base seeds of s1750_P95 read 7.0 and 18.0 s).
+  * **Early stopping is the only policy that moves all three scenarios**, here as in E70, and on top of it both changes are neutral or worse: once a sub-MIP stops at a share of the remaining gap, the big kind's long limit no longer binds.
+* **Verdict**: both dropped (registry P6). What stays: the solver now logs the gain per kind (`lns kinds (tries/wins/s/gain in bp)`), so the timed screen will show gain per second by kind from real 20-worker runs; and the note that per-worker adaptation has too few samples to matter in a 10-30 s solve, so if the kind mix or the starting size is to change it has to be by fixed setting, tested at tier 2.
