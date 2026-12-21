@@ -112,7 +112,7 @@
   {
    "id": "P6", "lane": "P", "status": "dropped", "tier": 1, "option": null, "parent": null, "experiment": "E78",
    "title": "Choose LNS neighbourhoods by gain per second, or drop the slow big kind",
-   "hypothesis": "The adaptive weights reward a win however long it took; the big kind (three times the time limit) takes most of the LNS time on s1750_P95 for a fifth of the wins.",
+   "hypothesis": "The adaptive weights reward a win however long it took; the big kind (three times the time limit) takes about two thirds of the LNS time on s1750_P95 for a third of the wins.",
    "change": "`lns_sim.py` policies: score \"rate\" (kinds chosen by recent gain per CPU-second) and big false, each with and without early stopping.",
    "assumptions": "A worker makes enough sub-MIPs to learn the rates; the big kind's gains do not unlock later ones.",
    "drop_rule": "Not sooner within 1% than the same policy without the change on at least two of three scenarios in simulation.",
