@@ -1591,3 +1591,45 @@ All four ideas come from the stored cold preset runs (final presets table, 60 ru
   The crossover frees the projects any improvement moved (57-114 of 233) and lets each move only inside the span of starts the schedules give it. It needs up to 3 s, so per second it yields 4-5 times an ordinary neighbourhood at the 1% and 0.4% levels. In the solver every improving sub-MIP result, kept or not, goes into a ring of 8 shared by the workers, and the crossover is one more neighbourhood kind for the adaptive selection.
 * **Lazy ramp-up (`lazy_rampup`, with `cold_seed`).** The root LP bound is 0.04-0.46% below the reference on these scenarios, so at the 1% target it certifies a good schedule by itself, and strong branching (3-8 s on all 20 workers, longer when LNS holds 12 of them) buys nothing. With the option the tree is built only once the schedule is within 2 x the target gap of the root bound, or has stalled for 5 s; until then the tree's 8 workers run LNS in one-second turns.
 * **Not yet known**: whether any of this shortens a 20-worker solve. Parallel runs made while another job held 7 of the 20 cores were too noisy to read and are not reported. The screen runs on a quiet machine.
+
+### E74: what the stored runs say about the schedule race (tier 0, no new solver runs)
+
+Three questions asked of the stored cold preset runs (final presets table: 60 runs on a quiet machine with 20 workers, 3 seeds), with the new lane-M tools. `progress.py runs <campaign>` gives one CSV row per stored run (phases, first schedule, seconds to each distance from the reference, sub-MIPs per neighbourhood kind, late wins, tree utilization, load); `progress.py race <campaign>` gives the table below; `tier0.py p2` the movement test. The idea registry (`benchmarks/progress/ideas.json`, `progress.py ideas`) now holds every open and dropped idea with its drop rule.
+
+* **Who supplies the early gains?** Seconds from the first schedule until the schedule is within a distance of the reference (0.5% preset, median of 3 seeds), and the share of the gain made while more than 2% off that arrived in whole-schedule steps: more than 60 projects changed between two consecutive incumbents, which one LNS step cannot do (it frees at most 60), so the schedule came from a tree leaf.
+
+| Scenario | Ramp-up ends | First schedule | It is off by | to 5% | to 2% | to 1% | to 0.5% | Whole-schedule share above 2% |
+|---|---|---|---|---|---|---|---|---|
+| s1750_P50 | 6.2 s | 7.1 s | 339% | +3.4 | +5.6 | +13.4 | +50.4 | 98% |
+| s1750_P95 | 8.1 | 9.6 | 439% | +9.0 | +32.6 | +41.9 | +159.7 | 58% |
+| s2000_P50 | 4.6 | 5.4 | 143% | +1.9 | +3.3 | +4.9 | +11.3 | 30% |
+| s2000_P50high | 4.6 | 5.4 | 204% | +1.0 | +4.3 | +7.3 | +10.2 | 65% |
+| cfads_P50 | 3.0 | 3.8 | 6% | +0.1 | +0.3 | +2.0 | +2.8 | 99% |
+| cfads_P95 | 4.0 | 5.0 | 133% | +1.6 | +3.1 | +3.5 | +3.5 | 99% |
+| cfadsds_P50 | 8.3 | 9.4 | 150% | +1.0 | +3.3 | +3.3 | +9.5 | 91% |
+| cfadsds_P50high | 8.3 | 9.3 | 126% | +0.9 | +2.2 | +5.4 | +9.4 | 97% |
+| cfadsds_P95 | 6.6 | 8.1 | 14% | +0.6 | +1.0 | +3.5 | +9.6 | 0% |
+| cfadsds_P95high | 6.7 | 8.3 | 12% | +0.2 | +0.8 | +2.9 | +9.8 | 0% |
+
+  * On 9 of 10 scenarios the solver goes from its first schedule to within 2% in 0.3-5.6 s, although that schedule is 6% to 440% off. Over all 60 runs a median **61% of the gain above 2% comes from whole schedules supplied by leaves**; below 2% it is 19% (68 of 1,314 steps), so the tail is neighbourhood search.
+  * This repeats two October notes with numbers: a pure-LNS run from a weak schedule was still 1.3% off at 120 s (E13), and HiGHS on the unsplit model is 3-14% off after 60 s while HiGHS on 20 ramp-up leaves reaches 0.5% in 8 s (E37). The strong-branching splits make the good early schedules.
+* **Does the one-core LNS simulation agree?** No, and that limits what it can be used for. From the millisecond seed (10-29% off) the simulated base policy needs 10.8 s, more than 25 s, more than 25 s and 20.0 s to reach 2% on cfadsds_P50, cfadsds_P95, s1750_P95 and s2000_P50. The stored runs need 3.3, 1.0, 32.6 and 3.3 s from a first schedule that is further off. Started from a stored schedule 2% off, the simulated base needs 1.5-10.4 s to reach 1% where the stored runs need 0-2.5 s. The simulation has no leaves, so it understates the base solver by 3 to more than 25 times early on, and by about 4 times in the tail on two of the three scenarios. **Its policy tables (E70-E72) rank LNS policies against an LNS-only base; they are not predictions of 20-worker times.**
+* **What this means for E68-E72, before the timed screen:**
+  * The seed (E68) has to beat the leaves, which need 1-3 s after the ramp-up. LNS from the seed gets there no sooner in simulation, and LNS workers that are busy during the ramp-up slow it: with 8, 12 and 16 LNS workers started at second zero (E39 confirmation runs, before E42 moved LNS behind the ramp-up) the ramp-up ended at 5.4-9.3 s, 6.3-11.6 s and 9.3-18.0 s on six scenarios, against 4.6-8.3 s today. Expect the seed to be about neutral at 1%.
+  * The lazy ramp-up (E72) withholds exactly the leaves that supply the early gains. Expect it to lose.
+  * Early stopping (E70) and the crossover (E71) act on the tail (2% down to the certificate), which is 33-86% of a 0.5% solve (median about 60%) and is LNS-driven. They remain the credible levers, and should be screened **without** the seed as well: arms `sub` (0.5% only so far), `subcross` and the 1% versions are added in a second spec.
+  * These are predictions from stored runs. The screen decides.
+* **P2 (search where the schedule is still changing): dropped at tier 0.** 58 stored cold runs, frozen at the third improvement, at the first schedule within 2% and at the first within 1%. A rule is scored by how well its ranking of the projects at the freeze predicts which of them have another start in the final schedule (area under the ROC curve; 0.5 is random):
+
+| Freeze at | Family | Projects that move later | Moved recently (P2) | Distance from the root LP's mean start | Total spend |
+|---|---|---|---|---|---|
+| first within 2% | flat envelope | 35% | 0.75 | 0.80 | 0.54 |
+| first within 2% | CFADS | 77% | 0.57 | 0.76 | 0.42 |
+| first within 2% | CFADS less debt service | 52% | 0.54 | 0.70 | 0.35 |
+| first within 1% | flat envelope | 23% | 0.70 | 0.81 | 0.55 |
+| first within 1% | CFADS | 65% | 0.59 | 0.71 | 0.46 |
+| first within 1% | CFADS less debt service | 33% | 0.54 | 0.59 | 0.39 |
+
+  * Recent movement predicts later movement on the flat envelope and is close to random on both CFADS families: the drop rule (no lift on a held-out family) is met. At the third improvement it is 0.52-0.54 everywhere, because the early steps replace the whole schedule.
+  * The LP-disagreement signal is better on every row (the top 45 projects by LP distance are 57-93% later movers at the earlier freezes). That neighbourhood exists (`lns_rins`, E39) and was within seed noise when timed. So knowing which projects to free is not what limits the search.
+* **Verdict**: the time before the first leaf schedule is the part of a cold solve that nothing above shortens, and it is 47% of a 1% solve and 24% of a 0.5% solve (medians, E67). E73 goes after it directly.

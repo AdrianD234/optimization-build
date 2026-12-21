@@ -1,14 +1,17 @@
 """Grand-plan progress tracking (docs/GRAND_PLAN.md, lane M): profiles of stored runs, the scoreboard history, charts.
 
     python benchmarks/experiments/progress.py profile <campaign> [<campaign> ...]     where each solve's time goes
+    python benchmarks/experiments/progress.py runs <campaign> [...] [--cold]          one CSV row per stored run
+    python benchmarks/experiments/progress.py race <campaign> [...]                   from the first schedule on
     python benchmarks/experiments/progress.py ladder <campaign> [<campaign> ...]      seconds to each certified gap
     python benchmarks/experiments/progress.py snapshot <label> --date 2026-10-17 [--presets c1,c2] [--proofs c3,c4]
            [--arms p1,p05] [--note "..."]                                             add a scoreboard snapshot
     python benchmarks/experiments/progress.py screen <campaign> [...] [--base base]   arms of a screen against base
     python benchmarks/experiments/progress.py report                                  rebuild docs/PROGRESS.md + charts
+    python benchmarks/experiments/progress.py ideas [--status open,testing] [--lane P] the idea registry as a table
 
-Campaigns are folders under private/cpo/results/ (real data, gitignored). `profile` and `ladder` only read stored
-records, so they run at any machine load. `snapshot` writes per-scenario medians (aggregates, as in EXPERIMENTS.md)
+Campaigns are folders under private/cpo/results/ (real data, gitignored). `profile`, `runs`, `race` and `ladder` only
+read stored records, so they run at any machine load. `snapshot` writes per-scenario medians (aggregates, as in EXPERIMENTS.md)
 to benchmarks/progress/history.csv, which `report` turns into docs/PROGRESS.md and docs/progress/*.svg.
 
 Preset campaigns hold runs labelled <scenario>__<arm>__<warm|cold>__seed<k>; proof campaigns hold
@@ -29,6 +32,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CPO = Path(os.environ.get("CAPOPT_CPO", ROOT / "private" / "cpo"))
 HISTORY = ROOT / "benchmarks" / "progress" / "history.csv"
+IDEAS = ROOT / "benchmarks" / "progress" / "ideas.json"
+IDEA_FIELDS = ["id", "lane", "status", "tier", "option", "parent", "experiment", "title", "hypothesis", "change",
+               "assumptions", "drop_rule", "result", "counter_example", "updated"]
 DOC = ROOT / "docs" / "PROGRESS.md"
 CHARTS = ROOT / "docs" / "progress"
 
@@ -97,6 +103,108 @@ def phase_profile(rec: dict) -> dict:
 def _med(xs):
     xs = [x for x in xs if x is not None]
     return statistics.median(xs) if xs else float("nan")
+
+
+WITHIN = [0.10, 0.05, 0.02, 0.01, 0.005]  # distances from the reference objective
+WHOLE = 60  # an LNS step frees at most its size cap + 15 = 60 projects: a bigger change is a schedule from a tree leaf
+
+
+def run_profile(rec: dict) -> dict:
+    """Lane M1: everything one stored run's record says about where its time went, as flat numbers. On top of
+    `phase_profile`: the tree and worker start-up split of the ramp-up figure (runs from E73 on), the distance of the
+    first schedule from the reference and the seconds until the schedule was within each WITHIN distance, sub-MIPs
+    tried, won and their seconds per neighbourhood kind, late wins (E69), tree utilization, re-splits, the load tag."""
+    out = phase_profile(rec)
+    log, trace, ref = rec.get("log", []), rec.get("trace") or [], rec.get("reference_objective")
+
+    def find(pattern: str):
+        return next((m for line in log if (m := re.search(pattern, line))), None)
+
+    m = find(r"ramp-up: (\d+) leaves, (\d+) pruned")
+    out["leaves"], out["pruned"] = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+    m = find(r"ramp-up phases: tree ([\d.]+)s from ([\d.]+)s.*?workers ready (?:[\d.]+-([\d.]+)s)?")
+    out["tree_s"], out["tree_from"], out["workers_ready"] = (
+        (float(m.group(1)), float(m.group(2)), float(m.group(3)) if m.group(3) else None) if m else (None, None, None))
+    if ref and trace:
+        out["first_gap"] = (trace[0][1] - ref) / abs(ref)
+        out["final_gap"] = (min(v for _, v in trace) - ref) / abs(ref)
+        for q in WITHIN:
+            out[f"t_{q:g}"] = next((t for t, v in trace if (v - ref) / abs(ref) <= q), None)
+    m = find(r"lns kinds \(tries/wins/s\): (.*)")
+    if m:
+        for i, (a, b, c) in enumerate(re.findall(r"k\d+ (\d+)/(\d+)/(\d+)", m.group(1))):
+            out[f"k{i}_tries"], out[f"k{i}_wins"], out[f"k{i}_s"] = int(a), int(b), int(c)
+    m = find(r"lns late wins: (\d+) of (\d+) .*?; (\d+) merged into it, (\d+) thrown away")
+    if m:
+        out["late"], out["merged"], out["thrown"] = int(m.group(1)), int(m.group(3)), int(m.group(4))
+    m = find(r"tree utilization: (\d+)%")
+    out["tree_busy"] = int(m.group(1)) / 100 if m else None
+    m = find(r"re-splits: (\d+)")
+    out["resplits"] = int(m.group(1)) if m else None
+    load = rec.get("load") or {}
+    out["other_cores"], out["free_gb"] = load.get("other_cores_mean"), load.get("free_gb_min")
+    return out
+
+
+def runs(campaigns: list[str], cold_only: bool = False) -> str:
+    """One CSV row per stored run (private numbers: print or redirect under private/, never into the repo)."""
+    rows = []
+    for c in campaigns:
+        for f, rec in _records(c):
+            parts = f.stem.split("__")
+            if cold_only and "cold" not in parts:
+                continue
+            opts = {k: v for k, v in (rec.get("options") or {}).items() if k != "seed"}
+            rows.append({"campaign": c, "scenario": _scenario(f.stem), "arm": "__".join(parts[1:-1]),
+                         "seed": parts[-1].replace("seed", ""), "options": json.dumps(opts, sort_keys=True),
+                         **run_profile(rec)})
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    import io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=cols, lineterminator="\n")
+    w.writeheader()
+    w.writerows({k: (f"{v:.4g}" if isinstance(v, float) else v) for k, v in r.items()} for r in rows)
+    return buf.getvalue().rstrip("\n")
+
+
+def race(campaigns: list[str]) -> str:
+    """The schedule race in stored cold runs, per scenario and arm (medians over seeds): when the first schedule
+    appeared and how far off it was, the seconds from it until the schedule was within each distance of the reference,
+    and how much of the gain made while more than 2% off came in whole-schedule steps (more than WHOLE projects changed
+    between two consecutive incumbents of the master's trace: a schedule from a tree leaf, not one LNS step)."""
+    rows: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for c in campaigns:
+        for f, rec in _records(c):
+            parts = f.stem.split("__")
+            ref, trace = rec.get("reference_objective"), rec.get("trace") or []
+            if "cold" not in parts or not ref or not trace:
+                continue
+            p = run_profile(rec)
+            p["whole_share"] = None
+            tf = f.with_name(f.stem + ".trace.jsonl")
+            if tf.exists():
+                inc = [e for e in map(json.loads, filter(str.strip, tf.read_text(encoding="utf-8").splitlines())) if "obj" in e]
+                gain = whole = 0.0
+                for a, b in zip(inc, inc[1:]):
+                    if (a["obj"] - ref) / abs(ref) > 0.02:
+                        gain += a["obj"] - b["obj"]
+                        whole += (a["obj"] - b["obj"]) * (sum(x != y for x, y in zip(a["starts"], b["starts"])) > WHOLE)
+                p["whole_share"] = whole / gain if gain > 0 else None
+            rows[(_scenario(f.stem), "__".join(parts[1:-1]))].append(p)
+    lines = ["| Scenario | Run | n | Ramp-up ends s | First schedule s | First schedule off by | "
+             + " | ".join(f"to {q:.1%}" for q in WITHIN) + " | Whole-schedule share above 2% |", "|" + "---|" * (7 + len(WITHIN))]
+    for (sc, arm), ps in sorted(rows.items(), key=lambda kv: (SCENARIOS.index(kv[0][0]) if kv[0][0] in SCENARIOS else 99, kv[0][1])):
+        cells = []
+        for q in WITHIN:
+            d = [p[f"t_{q:g}"] - p["first"] if p.get(f"t_{q:g}") is not None else None for p in ps]
+            miss = sum(x is None for x in d)
+            cells.append("-" if miss == len(d) else f"{_med(d):.1f}" + ("*" if miss else ""))
+        share = _med([p["whole_share"] for p in ps])
+        lines.append(f"| {sc} | {arm} | {len(ps)} | {_med([p['ramp'] for p in ps]):.1f} | {_med([p['first'] for p in ps]):.1f} | "
+                     f"{_med([p['first_gap'] for p in ps]):.0%} | " + " | ".join(cells)
+                     + f" | {'-' if share != share else f'{share:.0%}'} |")
+    return "\n".join(lines) + ("\n\nSeconds from the first schedule; `*` = some seeds never got there (median of the others), "
+                               "`-` = none did.")
 
 
 def profile(campaigns: list[str]) -> str:
@@ -463,11 +571,45 @@ def screen(campaigns: list[str], base: str = "base") -> str:
     return "\n".join(out + [f"{n} runs, {bad} load-contended (marked *)."])
 
 
+# ----------------------------------------------------------------------------------------------------- ideas
+def load_ideas() -> dict:
+    """Lane M3: the registry (benchmarks/progress/ideas.json), checked: every idea has every field, ids are unique,
+    statuses are known and parents exist."""
+    reg = json.loads(IDEAS.read_text(encoding="utf-8"))
+    seen: set[str] = set()
+    for idea in reg["ideas"]:
+        missing = [k for k in IDEA_FIELDS if k not in idea]
+        if missing or set(idea) - set(IDEA_FIELDS):
+            raise ValueError(f"{idea.get('id')}: fields missing {missing}, unknown {sorted(set(idea) - set(IDEA_FIELDS))}")
+        if idea["id"] in seen:
+            raise ValueError(f"duplicate id {idea['id']}")
+        seen.add(idea["id"])
+        if idea["status"] not in reg["status_values"]:
+            raise ValueError(f"{idea['id']}: unknown status {idea['status']}")
+    for idea in reg["ideas"]:
+        if idea["parent"] is not None and idea["parent"] not in seen:
+            raise ValueError(f"{idea['id']}: unknown parent {idea['parent']}")
+    return reg
+
+
+def ideas(status: str = "", lane: str = "") -> str:
+    keep_s, keep_l = [x for x in status.split(",") if x], [x for x in lane.split(",") if x]
+    rows = [i for i in load_ideas()["ideas"] if (not keep_s or i["status"] in keep_s) and (not keep_l or i["lane"] in keep_l)]
+    out = ["| Id | Status | Tier | Idea | Option | Result so far | Drop if |", "|" + "---|" * 7]
+    out += [f"| {i['id']} | {i['status']} | {i['tier']} | {i['title']} | {i['option'] or ''} | {i['result']} | "
+            f"{i['drop_rule']} |" for i in rows]
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     names = [a for a in sys.argv[2:] if not a.startswith("--")]
     if cmd == "profile":
         print(profile(names))
+    elif cmd == "runs":
+        print(runs(names, "--cold" in sys.argv))
+    elif cmd == "race":
+        print(race(names))
     elif cmd == "ladder":
         print(ladder(names))
     elif cmd == "snapshot":
@@ -476,5 +618,7 @@ if __name__ == "__main__":
         print(screen(names, _arg("--base", "base")))
     elif cmd == "report":
         report()
+    elif cmd == "ideas":
+        print(ideas(_arg("--status", ""), _arg("--lane", "")))
     else:
         print(__doc__)

@@ -102,7 +102,8 @@ Recommended priority: **A, then B as a diagnostics track, C riding along.** A is
 * GPT-6.3 agent: 6 PDFs read in full, 9 papers screened by abstract only (listed in `private/research/2026-12/gpt/COULD_NOT_FETCH.md`), no failed downloads.
 * Neon agent: 17 PDFs reported read in full, the 896-page BSD preprint partly read, 10 items not fetched (`private/research/2026-12/neon/COULD_NOT_FETCH.md`).
 * Reviewed directly for this plan: the ZIB paper in full; RIFT's design, results and correctness sections; the HiGHS 1.16.1 source and pull request behind step 0; the first page of the BSD preprint. The other papers rest on the agents' summaries.
-* Worth fetching by hand: the Anthropic MIPLIB announcement (behind a login), OpenAI's posts on its agent set-up (blocked to automated fetchers), and arXiv 2611.37386 on automated Lagrangian relaxation, which neither agent read and which bears on the parked year-block bound (H16).
+* Worth fetching by hand: the Anthropic MIPLIB announcement (behind a login) and OpenAI's posts on its agent set-up (blocked to automated fetchers).
+* Read since (2026-12-21, notes in [research/MILP_FRONTIER.md](research/MILP_FRONTIER.md), addendum): arXiv 2611.37386 on automated Lagrangian relaxation (it chooses what to dualise and does not split variables, so it does not reach the parked year-block bound, H16; its bound-curve score is worth copying for lane D), and arXiv 2612.25959 on decision-diagram parallel branch-and-cut (low relevance).
 
 ## 4. Step 0: protect the baseline
 
@@ -149,6 +150,8 @@ Parked by decision (2026-10-17), evidence unchanged: a HiGHS C++ fork for an in-
 | M1 | A deterministic profile per run: time per phase, time to first schedule, ramp-up LP count, nodes and simplex iterations per leaf, sub-MIPs tried and won per kind, load tag | Makes section 2 a command instead of a one-off, and gives screens a measure that survives a busy machine |
 | M2 | Frozen fixtures: the seven hard s2000_P50 leaves (already exported for E33), a set of ramp-up node states with their child LPs, early-schedule triples from stored traces | Tier 0 and 1 tests replay these and need no campaign |
 | M3 | A machine-readable idea registry beside the tracker: hypothesis, parent, the single change, assumptions, drop rule, result, first counter-example | Stops re-proposals; lets a fresh agent pick the next item without reading 1,500 lines |
+
+M1 and M3 exist since 2026-12-21 (E74): `progress.py runs` and `progress.py race` profile stored runs, and the registry is [`benchmarks/progress/ideas.json`](../benchmarks/progress/ideas.json), printed by `progress.py ideas --status open,testing`. A new session should start from that table.
 | M4 | A validity corpus: every feasible schedule in every stored trace | Any new cut or implication must hold on all of them |
 
 ## 6. The loop
