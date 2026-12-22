@@ -121,13 +121,24 @@
    "updated": "2026-12-22"
   },
   {
-   "id": "P9", "lane": "P", "status": "testing", "tier": 2, "option": "cutoff_after", "parent": "P7", "experiment": "E82",
+   "id": "P10", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": "E83",
+   "title": "Wider neighbourhoods when LNS stalls on a good schedule",
+   "hypothesis": "A dive ends in a schedule that is optimal for every neighbourhood of 25-45 projects; the escapes seen change 170 or more.",
+   "change": "`lns_sim.py` with 60-120 freed projects and 8 s per sub-MIP, with and without early stopping, from the stored best dive.",
+   "assumptions": "HiGHS still improves a 60-120 project sub-MIP within 8 s.",
+   "drop_rule": "Not at least 0.05 points closer to the reference than the plain policy after 20 virtual seconds on both seeds.",
+   "result": "Simulation running.",
+   "counter_example": null,
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "P9", "lane": "P", "status": "dropped", "tier": 2, "option": "cutoff_after", "parent": "P7", "experiment": "E82",
    "title": "Let the tree's first leaves search without the cutoff after a dive stage",
    "hypothesis": "The presets give leaves launched after 10 s the incumbent as HiGHS' cutoff (a proof setting). A dive stage of 14-16 s puts every leaf past that mark, so no leaf ever searches freely.",
    "change": "`cutoff_after=60` with `lp_dives=20` on the four hardest scenarios; if it helps, count the 10 s from the end of the ramp-up.",
    "assumptions": "The escape from the stall comes from leaves: in the stored runs it is one step that changes 172-179 projects.",
    "drop_rule": "cfadsds_P95 at 0.5% not certified within 62 s (20% over base) on both seeds.",
-   "result": "Queued (8 timed runs). Stored traces: after the tree starts, the dive arm gets no whole-schedule step on any of the four; the base run of cfadsds_P95 escapes with one at 45 s, diveall with one at 70 s.",
+   "result": "Timed, 6 of 8 runs (some disturbed): cfadsds_P95 not certified in 90 s on either seed, stuck at 0.41% like the plain dive arm; cfadsds_P95high 24 s on both, as before; s1750_P95 not certified on either seed. Stored traces: after the tree starts, the dive arm gets no whole-schedule step on any of the four; the base run of cfadsds_P95 escapes with one at 45 s, diveall with one at 70 s.",
    "counter_example": "That base leaf was also launched after 10 s, so a cutoff does not rule the escape out.",
    "updated": "2026-12-22"
   },
