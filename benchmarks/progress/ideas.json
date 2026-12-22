@@ -125,10 +125,10 @@
    "title": "Dives and restarts with the fairness layers",
    "hypothesis": "The layers double the time to a certificate (E54), mostly the wait for a schedule that is good and fair; the dives and restarts attack that wait.",
    "change": "The dive arm with early stopping, crossover, `lns_restart` and `lns_refill` against the preset: class only, region only and both on s2000_P50 and cfadsds_P50, both on cfadsds_P95 and s1750_P50; 1% and 0.5%, one seed, 120 s.",
-   "assumptions": "A dive's last LP prices the shortfall well enough to end in a fair schedule. It dives without the MIR cuts.",
+   "assumptions": "A dive's last LP prices the shortfall well enough to end in a fair schedule. It dives with the MIR cuts (R5).",
    "drop_rule": "Under 5% better than the preset on the shifted geometric mean, or a case more than 20% slower.",
-   "result": "Queued, after a one-core check of the dives' quality.",
-   "counter_example": "The LP hardly pays the lumpy shortfall (the Jensen gap), so a dive may walk into it only at the end; and the fast pulse tree (R1) is off whenever the MIR cuts are on.",
+   "result": "One core, best of the solver's 20 dives above the root bound, without and with the cuts in the dive: class only 0.89 and 0.89% (s2000_P50), 0.36 and 0.39% (cfadsds_P50); region only 1.15 and 1.10%, 1.72 and 0.45%; both 1.86 and 1.74%, 2.01 and 0.39%, cfadsds_P95 2.10 and 1.50%, s1750_P50 1.56 and 1.54%. Timed screen queued.",
+   "counter_example": "The first dive alone is 0.8-8% off: with layers the solve depends on several dives.",
    "updated": "2026-12-23"
   },
   {
@@ -138,7 +138,7 @@
    "change": "The cuts are separated on the pulse twin and written in both encodings, so `tree_pulse` and `tree_basis` work with the layers. LP dives start after the cuts.",
    "assumptions": "The cut rows do not undo the pulse form's advantage: there are 4-36 of them.",
    "drop_rule": "The tree's LP work does not fall by half on the layered instances, one core.",
-   "result": "In the solver; exactness tested against brute force. One-core count running.",
+   "result": "One core, 8 layered cases (class, region, both), the same 184-192 LPs with the cuts on: x0.13 of today's CPU (0.08-0.23) with the parent's basis, x0.19 without; root bounds equal to 8e-15 and the tree's gain x0.99-1.00. Passes its rule. Exact against brute force. Not timed yet (e87_screen).",
    "counter_example": null,
    "updated": "2026-12-23"
   },

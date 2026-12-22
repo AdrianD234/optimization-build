@@ -1850,3 +1850,33 @@ The ramp-up waits for the last of the 20 dives. In the stored timed runs the bes
 | cfadsds_P95high | 25.1*, 24.5* | 22.4*, 27.7 | 14.0 | 10.8 |
 
 * **Why**: the tree has its 24 leaves after 3-6 s, before a good dive is in. It then prunes nothing (0-2 nodes, against 58-66 when it waits), and the workers solve leaves that a finished dive would have made unnecessary. Waiting for the dives is not idle time: it is what makes the tree small.
+
+### E87-E88: the new cold start with the fairness layers (P14, R5)
+
+The screens above use the scenarios without layers. With activity-class and regional fairness on, a cold certificate takes about twice as long (E54), and two of the new parts did not reach those models: the tree fell back to the step LPs whenever the shortfall cuts (E55) were on, because the cut rows were written for the step columns, and the dives ran without those cuts.
+
+* **What changed (R5)**: the cuts are separated once, on the pulse twin, and written in both encodings. The tree and the dives use the twin with the cuts, the leaves and LNS the step model with the same cuts. Tested: both forms of a cut have the same slack at every schedule tried, equal root bounds, and solves with dives, restarts and layers match brute force.
+* **The tree's LP work, one core** (24 leaves, 4 candidates, `ramp_lp.py --dir layers --cuts 5`; CPU seconds):
+
+| Scenario | Layers | Step LPs (today) | Pulse LPs | Pulse LPs from the parent's basis |
+|---|---|---|---|---|
+| s2000_P50 | class | 27.5 | 4.9 | 3.7 (x0.14) |
+| s2000_P50 | region | 20.2 | 3.8 | 2.6 (x0.13) |
+| s2000_P50 | both | 29.5 | 5.1 | 3.8 (x0.13) |
+| cfadsds_P50 | class | 45.6 | 11.5 | 6.0 (x0.13) |
+| cfadsds_P50 | region | 29.3 | 5.6 | 3.9 (x0.13) |
+| cfadsds_P50 | both | 35.4 | 5.1 | 3.7 (x0.10) |
+| cfadsds_P95 | both | 48.0 | 5.9 | 4.1 (x0.08) |
+| s1750_P50 | both | 34.5 | 10.7 | 7.9 (x0.23) |
+| **geometric mean** | | x1.00 | x0.19 | **x0.13** |
+
+* **The dives, one core** (the solver's plan of 20, best schedule above the root LP bound). The cuts also lift the root bound a little, which is part of the gain:
+
+| Scenario | Layers | Dives without the cuts | Dives with them |
+|---|---|---|---|
+| s2000_P50 | class / region / both | 0.89% / 1.15% / 1.86% | 0.89% / 1.10% / 1.74% |
+| cfadsds_P50 | class / region / both | 0.36% / 1.72% / 2.01% | 0.39% / **0.45%** / **0.39%** |
+| cfadsds_P95 | both | 2.10% | 1.50% |
+| s1750_P50 | both | 1.56% | 1.54% |
+
+* **Next**: 32 timed runs of the preset against dives with restarts on these eight cases, 1% and 0.5%. Drop rule: under 5% better on the shifted geometric mean, or a case more than 20% slower.
