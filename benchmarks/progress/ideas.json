@@ -132,14 +132,14 @@
    "updated": "2026-12-22"
   },
   {
-   "id": "P11", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": "E84",
-   "title": "When the search from a dive stalls, search again from a rough schedule",
-   "hypothesis": "The dive's schedule is a deep local optimum. A rough schedule is worse, but the search from it does not end in the same place: on cfadsds_P95 at 0.5% the seeded arm certified in 33 s and two arms starting from tree leaves in 28 s, one run each.",
-   "change": "`lns_sim.py` policies `restart`: a stall is 5 s that gain under a tenth of what the certificate still lacks. Then all or half of the workers restart from the quick schedule; the best schedule is kept, and the two searches join once the second overtakes. Control: half on each from the start.",
-   "assumptions": "Those three runs were not lucky: another seeded arm (lazy) did not certify in 90 s.",
-   "drop_rule": "The schedule good enough for the 0.5% certificate not reached within 45 virtual seconds on both seeds.",
-   "result": "Simulation queued.",
-   "counter_example": null,
+   "id": "P11", "lane": "P", "status": "testing", "tier": 2, "option": "lns_restart", "parent": "P7", "experiment": "E84",
+   "title": "When the search from a dive stalls, search from a leaf's schedule instead",
+   "hypothesis": "The dive's schedule is a deep local optimum. A leaf's first schedule is worse, but on cfadsds_P95 at 0.5% the search from one reaches the certificate by ordinary small steps; the solver throws such schedules away while a dive is ahead.",
+   "change": "`lns_restart=5`: 5 s that gain under a tenth of what the certificate still lacks count as a stall. LNS then moves to the best leaf schedule that was not good enough to be the incumbent, and back if it stalls there too or gets ahead. After dives the leaves of the first 10 s run without a cutoff, or they would report no such schedule.",
+   "assumptions": "The leaves deliver a schedule within a few seconds of the ramp-up, as they do in the presets.",
+   "drop_rule": "cfadsds_P95 at 0.5% not certified within 62 s (20% over base) on both seeds.",
+   "result": "Simulation of the first version (restart from the quick schedule, all or half of the workers): the second search ended 1.2-2.1% off on cfadsds_P95 and never overtook; dropped. Stored timed runs, cfadsds_P95, one seed: two arms that start from a leaf's schedule about 1.6% off certified without any whole-schedule step after it (48 s and 60 s, disturbed). The leaf version is in the solver, timed screen queued.",
+   "counter_example": "The base run needed a whole-schedule step from a leaf at 45 s to certify.",
    "updated": "2026-12-22"
   },
   {

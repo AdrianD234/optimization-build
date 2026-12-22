@@ -1803,3 +1803,20 @@ A cold solve has no schedule until the ramp-up ends and a leaf MIP returns one (
 * Root LP of s2000_P50, cfadsds_P95 and s1750_P95: 0, 0 and 3 dominated pairs with holding cash free, 0 everywhere with the valid cost; the cuts close 0.0% of the root gap. For valid pairs that is a theorem: an LP optimum holding a dominated pair could be improved by moving weight to the better one.
 * Branching can forbid the better pair, so the leaves were checked too: 0 of 40 leaves on s2000_P50 and 0 of 40 on cfadsds_P95, even with holding cash free.
 * **Verdict**: dropped. Funding is so tight that a swap that spends no more in any year and gains PV hardly exists. Exchanges of three or more projects were not tested.
+
+### E82-E84: the search that stalls after a dive (P8-P11)
+
+At 0.5% the dives (E79) shorten most cold solves, but cfadsds_P95 gets worse: the best dive is 0.52% off the reference, LNS brings it to 0.41% and stays there for the rest of a 90 s run, where today's preset certifies in 52 s. Four remedies, each with its drop rule set beforehand. Simulations: `lns_sim.py`, 12 virtual workers on one core, no tree, so direction only.
+
+| Idea | Test | Outcome (cfadsds_P95, seeds 0 and 1) | Verdict |
+|---|---|---|---|
+| P8: search from several dives at once (crossover partners, or groups that join later) | simulation, 20 s | 0.36% and 0.36% (partners), 0.37% and 0.40% (groups) off, against 0.36% and 0.39% | dropped |
+| P9: leaves run without the incumbent as cutoff for 60 s | timed, 7 of 8 runs, 5 disturbed | not certified in 90 s on either seed, 0.41% off | dropped |
+| P10: free 60-120 projects at a time, 8 s per sub-MIP | simulation, 20 s | 0.49% and 0.42%; with early stopping 0.35% and 0.49%; usual sizes 0.36% and 0.35% | dropped |
+| P11, first version: on a stall, restart all or half of the workers from the quick schedule (E68) | simulation, 45 s | the second search ended 1.2-2.1% off and never overtook; no policy reached the certificate | dropped |
+
+* P11 was also simulated on s1750_P95 and s1500_P50 (one seed). Restarting everybody overtook the dive on both, but ended no better than not restarting (0.61% against 0.54% off, 0.40% against 0.37%).
+* **What the stored timed runs say.** On cfadsds_P95 the arms with the faster tree and no dives (`tree_pulse`, with and without `tree_basis`) take a leaf's schedule about 1.6% off and certify by small steps alone (steps that changed 75 or more of the 233 projects brought 0.01 points or less). So the place the search starts from matters more than how good it is. A leaf's schedule is such a place; the quick schedule is not, and a dive's is a dead end here. One seed each, and both runs were disturbed.
+* While a dive is ahead, the solver throws those leaf schedules away, and leaves launched more than 10 s into the solve do not even report them (the preset's cutoff). P9 lifted the cutoff but still threw them away.
+* **P11, second version, in the solver as `lns_restart=seconds` (off by default)**: the best leaf schedule that is worse than the incumbent is kept in a second slot. When LNS gained under a tenth of what the certificate still lacks in the last few seconds, all LNS workers move to that schedule. They return to the incumbent when the second search stalls too, or when it gets ahead and becomes the incumbent. The incumbent is never given up and the bound is untouched. With dives, the 10 s after which leaves get the cutoff count from the end of the ramp-up.
+* **Next**: 8 timed runs on the four hardest scenarios. Drop rule: cfadsds_P95 not certified within 62 s on both seeds.

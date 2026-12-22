@@ -407,7 +407,7 @@ def _lower_priority() -> None:
 
 def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_path=None, rel_gap=1e-9, live=None,
           steal=None, proof_options=None, low_priority=False, primal_options=None, priority=None, gbound=None,
-          ring=None):
+          ring=None, second=None):
     if low_priority:
         _lower_priority()
     model = last_year_model(I.load(name), L, encoding, balance)
@@ -415,7 +415,8 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
         model.aux["priority"] = set(priority)
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
               cuts_loaded=False, rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
-              primal_options=primal_options or {}, gbound=gbound, ring=ring, balance=balance)
+              primal_options=primal_options or {}, gbound=gbound, ring=ring, second=second,
+              balance=balance)
 
 
 def _load_cuts() -> None:
@@ -454,6 +455,27 @@ def _offer(starts: np.ndarray, obj: float) -> None:
         if obj < _W["best_val"].value:
             _W["best_val"].value = obj
             _W["best_starts"][:] = [int(s) for s in starts]
+
+
+def _offer_second(starts: np.ndarray, obj: float) -> None:
+    """P11: keep the best schedule of the second search (see solve_parallel's lns_restart)."""
+    with _W["lock"]:
+        if obj < _W["second"][0].value:
+            _W["second"][0].value = obj
+            _W["second"][1][:] = [int(s) for s in starts]
+
+
+def _turn(second: tuple, ring: tuple | None, turn: int) -> bool:
+    """P11: hand LNS over to the other search, unless that has happened since `turn` was read. Call with the lock
+    held. The crossover ring starts empty: its schedules belong to the search that is being left."""
+    if second[2].value != turn:
+        return False
+    if turn % 2:  # back to the best schedule; the slot waits for a new one
+        second[0].value = np.inf
+    second[2].value = turn + 1
+    if ring is not None:
+        ring[1].value = 0
+    return True
 
 
 def _dive_task(width: int, deviate: int | None, t0: float, deadline: float) -> dict:
@@ -497,6 +519,8 @@ def _solve_leaf(splits: list[Split], time_limit: float, seed: int, t0: float, le
         st = model.starts_from_solution(np.asarray(e.data_out.mip_solution))
         obj = objective(model.inst, st)
         found.append((time.time() - t0, obj))
+        if _W.get("second") is not None and obj >= _W["best_val"].value:
+            _offer_second(st, obj)  # P11: too poor to be the incumbent, but another place to search from
         _offer(st, obj)
 
     live = _W.get("live")
@@ -609,6 +633,7 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
     base_kinds = 4 if inst.penalised else 3
     n_kinds = base_kinds + (1 if big else 0) + (1 if rins else 0)
     rins_kind = n_kinds - 1 if rins else -1
+    second = _W.get("second")  # P11: (value, starts, turn); on odd turns LNS works on this schedule
     ring = _W.get("ring") if cross else None  # E71: (schedules, pushes so far), shared by the workers
     cross_kind = n_kinds if ring is not None else -1
     n_kinds += ring is not None
@@ -625,8 +650,9 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             time.sleep(0.2)
             continue
         with _W["lock"]:
-            cur = np.array(_W["best_starts"][:], dtype=np.int64)
-            cur_val = _W["best_val"].value
+            turn = int(second[2].value) if second is not None else 0
+            at = (second[1], second[0]) if turn % 2 else (_W["best_starts"], _W["best_val"])
+            cur, cur_val = np.array(at[0][:], dtype=np.int64), at[1].value
         kind = int(rng.choice(n_kinds, p=weights / weights.sum())) if alns else int(rng.integers(n_kinds))
         limit = sub_limit
         span = None
@@ -711,14 +737,16 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             obj = objective(inst, st)
             if obj < cur_val - 1e-9 * abs(cur_val):
                 k_gain[kind] += (cur_val - obj) / abs(cur_val) * 1e4
-                if ring is not None:  # E71: remember it for the crossover, whether or not it becomes the incumbent
+                same = second is None or second[2].value == turn  # P11: False once LNS was handed over meanwhile
+                if ring is not None and same:  # E71: remember it for the crossover, whether or not it becomes the incumbent
                     with _W["lock"]:
                         slot = int(ring[1].value) % (len(ring[0]) // inst.n)
                         ring[0][slot * inst.n:(slot + 1) * inst.n] = [int(x) for x in st]
                         ring[1].value += 1
                 with _W["lock"]:
-                    now_val = _W["best_val"].value
-                    now = np.array(_W["best_starts"][:], dtype=np.int64) if now_val < cur_val else None
+                    at = (second[1], second[0]) if turn % 2 and same else (_W["best_starts"], _W["best_val"])
+                    now_val = at[1].value
+                    now = np.array(at[0][:], dtype=np.int64) if now_val < cur_val else None
                 if now is not None:  # E69: the shared incumbent moved while this sub-MIP ran
                     late += 1
                     if merge:
@@ -728,7 +756,15 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
                             st, obj = both, both_val
                             merged += 1
                     lost += obj >= now_val
-                _offer(st, obj)
+                if turn % 2 and same:  # P11: the second search; once it is ahead there is only one again
+                    if obj < _W["best_val"].value:
+                        _offer(st, obj)
+                        with _W["lock"]:
+                            _turn(second, ring, turn)
+                    else:
+                        _offer_second(st, obj)
+                else:
+                    _offer(st, obj)
                 found.append((time.time() - t0, obj))
                 wins += 1
                 won = True
@@ -814,7 +850,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
                    tree_pulse: bool = False, tree_basis: bool = False,
-                   lp_dives: int = 0) -> ParallelResult:
+                   lp_dives: int = 0, lns_restart: float = 0.0) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -881,6 +917,11 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         ramp-up: the first by the master while the pool spawns, the others on the workers, ahead of the LNS tasks. The
         ramp-up waits for them (idle work meanwhile) and never starts if a dive is within rel_gap of the root bound.
         As with cold_seed, LNS then starts at once and the ramp-up prunes against the live incumbent. 0 = off.
+    lns_restart (P11, E84): change the schedule LNS works on when it stalls: when this many seconds gained less than a
+        tenth of what the schedule still lacks for the certificate. LNS then moves to the best schedule the leaves have
+        found that was not good enough to be the incumbent, and returns to the best one if it stalls there too or as
+        soon as it gets ahead. With lp_dives, cutoff_after then counts from the end of the ramp-up: a leaf with a cutoff
+        reports only schedules better than the incumbent. The incumbent itself is never given up. 0 = off.
     lns_rins (E39): LNS also uses the LP-disagreement neighbourhood (see _lns_task).
     lns_alns (E20): adaptive neighbourhood selection in LNS (see _lns_task). The log totals tries/wins/seconds per kind.
     layer_cuts (E55): rounds of MIR cuts on the shortfall rows at the root (layers.mir_loop), shipped to the workers.
@@ -927,6 +968,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     ring = None  # E71: the last lns_cross improving LNS schedules, and how many were pushed in all
     if lns_cross > 0 and lns_workers > 0:
         ring = (ctx.Array("q", lns_cross * inst.n, lock=False), ctx.Value("q", 0, lock=False))
+    second = None  # P11: the second search's schedule (value, starts) and the turn: LNS works on it on odd turns
+    if lns_restart > 0 and lns_workers > 0:
+        second = (ctx.Value("d", np.inf, lock=False), ctx.Array("q", inst.n, lock=False), ctx.Value("q", 0, lock=False))
     free_slots = list(range(workers))
     census: list[tuple[float, float, int, str, int]] = []
     lns_kinds: list[list] = []  # (final bound, seconds, nodes, status, split count)
@@ -956,7 +1000,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                                          str(cuts_path) if (cut_rounds or layer_cuts) else None, rel_gap, live,
                                          steal,
                                          proof_options, low_priority, primal_options, priority, gbound,
-                                         ring))
+                                         ring, second))
     try:
         warm = [pool.submit(_noop) for _ in range(workers)]  # start spawning now; the master works meanwhile
         ready: list[float] = []  # when each start-up task finished (about when the workers came up)
@@ -1134,7 +1178,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             log.append(f"ramp-up held until {time.time() - t0:.1f}s: {n_turns} one-second LNS turns on the tree's "
                        f"workers, {wins} improvements; schedule "
                        f"{(best_val.value - root.bound) / abs(best_val.value):.2%} from the root bound")
-        t_ramp = time.time()
+        t_ramp, val_ramp = time.time(), best_val.value
         leaves, pruned = ramp_up(lp_model, n_leaves, tol if seeded else tol(), sb_candidates, sb_pool, width,
                                  pruned_bounds, deadline=t0 + time_limit, root_splits=root_splits, root=root)
         if pruned_bounds:
@@ -1170,6 +1214,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         races = racer_wins = 0
         racers: set = set()
         root_extends = 0
+        cutoff_from = time.time() if second is not None and dived else t0
+        turn, since = 0, [(t_ramp, val_ramp)]  # P11: whose turn it is, and that schedule's value over time
         while heap or any(not groups[rv[6]]["closed"] for rv in running.values()):
             if cancel is not None and cancel.is_set():
                 log.append(f"cancelled at {time.time() - t0:.1f}s")
@@ -1195,7 +1241,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 slot = free_slots.pop() if free_slots else -1
                 if slot >= 0:
                     steal[slot] = 0
-                cut = leaf_cutoff or (cutoff_after is not None and time.time() - t0 >= cutoff_after)
+                cut = leaf_cutoff or (cutoff_after is not None and time.time() - cutoff_from >= cutoff_after)
                 fut = pool.submit(_solve_leaf, splits, max(0.5, tl), k + 7919 * seed, t0, cut, slot, b)
                 running[fut] = (b, splits, sl, sl is not None and tl < remaining, slot, time.time(), k)
                 groups[k] = {"members": {fut}, "bound": b, "deadline": time.time() + max(0.5, tl), "closed": False,
@@ -1266,6 +1312,21 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 gbound.value = bound_now
                 bound_trace.append((time.time() - t0, bound_now))
                 sink_bound(bound_trace[-1][0], bound_now, L)
+            if second is not None and lns:
+                if second[2].value != turn:  # a worker handed LNS back: the second search overtook
+                    log.append(f"lns restart: the second search took the lead at {now - t0:.1f}s, "
+                               f"{best_val.value:.6e}")
+                    turn, since = int(second[2].value), []
+                v = second[0].value if turn % 2 else best_val.value
+                since.append((now, v))
+                then = next((q for t, q in reversed(since) if now - t >= lns_restart), None)
+                if (then is not None and v < np.inf and (turn % 2 or second[0].value < np.inf)
+                        and then - v < 0.1 * (v - rel_gap * abs(v) - bound_now)):
+                    with lock:
+                        if _turn(second, ring, turn):
+                            log.append(f"lns restart: stalled at {v:.6e} after {now - t0:.1f}s, moved to "
+                                       f"{best_val.value if turn % 2 else second[0].value:.6e}")
+                            turn, since = turn + 1, []
             for fut in done:
                 b, splits, sl, sliced, slot, started, g = running.pop(fut)
                 if slot >= 0:
