@@ -121,6 +121,17 @@
    "updated": "2026-12-22"
   },
   {
+   "id": "P8", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": null,
+   "title": "Search from several dives at once, and start the tree sooner after them",
+   "hypothesis": "After a dive every LNS worker improves the same schedule. When that one is a deep local optimum the search stalls; the other dives' schedules are thrown away although they differ.",
+   "change": "Keep the dives' schedules (also those worse than the best) as partners for the crossover neighbourhood and as other starting points for some LNS workers; start the ramp-up as soon as the tree's workers are free instead of after the last dive.",
+   "assumptions": "The dives' schedules differ in more than a few projects, and what separates them can be recombined.",
+   "drop_rule": "On the stored stall case, no better schedule after equal CPU than LNS from the best dive alone (one core, 3 seeds); then the timed screen's 5% rule.",
+   "result": "Not started. From the first dive screen's logs (one seed): cfadsds_P95 at 0.5% goes from 0.48% to 0.41% off the reference in 75 s after its dives, while the arms without dives certify in 28-52 s. The dive stage holds the tree back until 5-16 s.",
+   "counter_example": null,
+   "updated": "2026-12-22"
+  },
+  {
    "id": "D6", "lane": "D", "status": "open", "tier": 1, "option": null, "parent": null, "experiment": null,
    "title": "One strengthened Dantzig-Wolfe cut per block of years",
    "hypothesis": "The October block cut closed 54.5% of the root gap without shrinking the tree because it was a single objective cut (dual degeneracy, arXiv 2301.13149); one strengthened cut per block avoids that.",
