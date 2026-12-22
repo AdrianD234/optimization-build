@@ -18,8 +18,8 @@ A child LP that is infeasible is skipped; when every choice is infeasible the op
 again. An LP-integral point is a schedule; it is scored with the exact evaluator. Counted: LPs, simplex iterations,
 CPU seconds (time.process_time). `--lds n` adds n further dives per rule that avoid the first dive's first choices
 (limited discrepancy). `plan n` replays the solver's own dives (capopt.dive, solve(lp_dives=n)) one after the other,
-each giving up once its bound reaches the best schedule so far, and prints ratios only (`--dir layers`: instances with
-fairness layers).
+each giving up once its bound reaches the best schedule so far, and prints ratios only (`--dir layers --cuts 5`:
+instances with fairness layers, with the presets' cuts on their shortfall rows).
 Results go to private/cpo/results/<name>/ (gitignored); the table holds ratios only.
 """
 from __future__ import annotations
@@ -205,6 +205,9 @@ def plan(n: int) -> None:
     for sc in _arg("--scenarios", "s2000_P50").split(","):
         inst = I.load(CPO / "instances" / _arg("--dir", ".") / f"CPO233_{sc}.json")
         model = last_year_model(inst, inst.min_last_year(), "pulse", "cumulative")
+        if int(_arg("--cuts", "0")):  # R5: with the layers' cuts on the shortfall rows, as the solver now dives
+            from capopt.layers import mir_loop
+            mir_loop(model, int(_arg("--cuts", "0")))
         root = _lp_node(model, []).bound
         best, objs, cpu = np.inf, [], []
         for width, deviate in dive_plan(n):

@@ -1836,4 +1836,17 @@ At 0.5% the dives (E79) shorten most cold solves, but cfadsds_P95 gets worse: th
 The ramp-up waits for the last of the 20 dives. In the stored timed runs the best dive is often the last to end, so dropping dives early saves little, but on the hard scenarios the tree, and with it the leaves' schedules P11 needs, starts only after 9-16 s. With `dive_tree` (off by default) the 12 LNS workers make the dives and go on to LNS when none is left, while the other 8 workers build the tree from the moment the master's own dive is done. The ramp-up prunes against the live incumbent, so a dive that certifies still ends it.
 
 * **Risk**: 12 dives side by side instead of 19, so a late good dive arrives later; and the tree prunes against a weaker schedule.
-* **Next**: 22 timed runs (both targets, nine scenarios) of dives with early stopping, crossover, `lns_restart` and `dive_tree`. Drop rule: under 5% better than the same arm without it on the shifted geometric mean, or a scenario more than 20% slower.
+* **Timed (19 of 22 runs, seconds, * = load-tagged; one seed unless two are given): dropped.** Both columns use dives, early stopping and crossover; the left one is from the E81 and E84 screens.
+
+| Scenario | 0.5%: tree after the dives | 0.5%: tree beside them | 1%: after | 1%: beside |
+|---|---|---|---|---|
+| s2000_P50 | 8.8* | 16.7 | 4.7 | 5.2 |
+| s2000_P50high | 12.0* | 8.6* | 4.5 | 6.5 |
+| s1750_P50 | 9.3 | 17.1* | 8.2 | 12.6* |
+| s1750_P95 | >90, >90 | >90* | 30.4* | 78.3* |
+| cfadsds_P50 | 7.2 | 7.7 | 3.0 | 3.0 |
+| cfadsds_P50high | 7.4 | 8.4 | 3.1 | 3.0 |
+| cfadsds_P95 | 40.7*, 27.1 | 30.9, 33.4 | 8.6 | 9.5 |
+| cfadsds_P95high | 25.1*, 24.5* | 22.4*, 27.7 | 14.0 | 10.8 |
+
+* **Why**: the tree has its 24 leaves after 3-6 s, before a good dive is in. It then prunes nothing (0-2 nodes, against 58-66 when it waits), and the workers solve leaves that a finished dive would have made unnecessary. Waiting for the dives is not idle time: it is what makes the tree small.

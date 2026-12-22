@@ -28,6 +28,8 @@ stand-in for the tree phase's wall time that leaves out the master, the pool's o
 step/pool (today), pulse/pool (`tree_pulse`), pulse/pool+parent (each child from its parent's basis, which a real
 pool would have to ship with the task).
 
+`--dir layers --cuts 5`: instances with fairness layers, with the presets' cuts on their shortfall rows (R5).
+
 `run` and `pool` write private/cpo/results/<name>/<scenario>.json (real data, gitignored); the tables are aggregates.
 """
 from __future__ import annotations
@@ -197,7 +199,7 @@ def pool(name: str) -> None:
         f = out / f"{sc}.json"
         if f.exists():
             continue
-        inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+        inst = I.load(CPO / "instances" / _arg("--dir", ".") / f"CPO233_{sc}.json")
         L = inst.min_last_year()
         rec = {"scenario": sc, "L": L, "k": k, "leaves": n_leaves, "workers": workers, "modes": {}}
         for enc, rule in POOL_MODES:
@@ -241,6 +243,7 @@ def pooltable(name: str) -> str:
 
 
 def run(name: str) -> None:
+    cuts = int(_arg("--cuts", "0"))
     for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
     from capopt import instance as I
@@ -255,12 +258,15 @@ def run(name: str) -> None:
         f = out / f"{sc}.json"
         if f.exists():
             continue
-        inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+        inst = I.load(CPO / "instances" / _arg("--dir", ".") / f"CPO233_{sc}.json")
         L = inst.min_last_year()
         rec = {"scenario": sc, "L": L, "k": k, "leaves": n_leaves, "modes": {}}
         for enc, rule in MODES:  # a fresh model each time: a model keeps a warm LP solver
             step = last_year_model(inst, L, "step", "cumulative")
             model = step if enc == "step" else pulse_twin(step, "cumulative")
+            if cuts:  # R5: the shortfall cuts of the layers, as the solver separates them
+                from capopt.layers import mir_loop
+                mir_loop(model, cuts)
             rec["modes"][f"{enc}/{rule}"] = ramp(model, rule, k, n_leaves)
         f.write_text(json.dumps(rec, indent=1), encoding="utf-8", newline="\n")
         print(sc, " ".join(f"{m}: {r['cpu']:.1f}s" for m, r in rec["modes"].items()), flush=True)

@@ -495,3 +495,23 @@ def mir_loop(model, rounds: int = 5) -> tuple[list[float], list[tuple]]:
             model.builder.row(lo, hi, cols, vals)
         added += rows
     return bounds, added
+
+
+def rows_for(model, other, rows: list[tuple]) -> list[tuple]:
+    """Rows written in the columns of `other` (the pulse twin of `model`), in the columns of `model`. Start columns are
+    translated option by option; every other column is found by its name."""
+    start = {int(c): (p, j) for p, cols in enumerate(other.start_cols) for j, c in enumerate(cols)}
+    where = {name: i for i, name in enumerate(model.builder.names)}
+    out = []
+    for lo, _, cols, vals in rows:
+        terms: dict[int, dict[int, float]] = {}
+        rest = []
+        for c, v in zip(cols, vals):
+            if c in start:
+                p, j = start[c]
+                terms.setdefault(p, {})[j] = float(v)
+            else:
+                rest.append((where[other.builder.names[c]], float(v)))
+        rhs, hi, idx, val = _to_model_row(model, terms, [], 0.0, lo)
+        out.append((rhs, hi, idx + [i for i, _ in rest], val + [v for _, v in rest]))
+    return out

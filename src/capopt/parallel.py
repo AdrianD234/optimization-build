@@ -155,7 +155,11 @@ def _pack_basis(model: Model, h: highspy.Highs, x: np.ndarray) -> tuple | None:
         return None
     basic = np.asarray(basic, dtype=np.int32)
     rows = np.asarray(h.getSolution().row_value)
-    up = lambda v, hi, two: np.nonzero(two & (v >= hi - 1e-9 * np.maximum(1.0, np.abs(hi))))[0].astype(np.int32)  # noqa: E731
+
+    def up(v: np.ndarray, hi: np.ndarray, two: np.ndarray) -> np.ndarray:
+        i = np.nonzero(two)[0]  # both bounds finite
+        return i[v[i] >= hi[i] - 1e-9 * np.maximum(1.0, np.abs(hi[i]))].astype(np.int32)
+
     return len(col_hi), basic, up(x, col_hi, col_two), up(rows, row_hi, row_two)
 
 
@@ -414,35 +418,43 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
     if priority:
         model.aux["priority"] = set(priority)
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
-              cuts_loaded=False, rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
+              cuts_loaded=False, twin_rows=[], rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
               primal_options=primal_options or {}, gbound=gbound, ring=ring, second=second,
               dive_next=dive_next, balance=balance)
 
 
 def _load_cuts() -> None:
-    """Append the master's root cuts (written to cuts_path before any task that needs them is submitted)."""
-    if _W["cuts_loaded"] or not _W["cuts_path"]:
+    """Append the master's root cuts (written to cuts_path before any task that needs them is submitted; a dive or an
+    LNS task may come before them and does without)."""
+    if _W["cuts_loaded"] or not _W["cuts_path"] or not Path(_W["cuts_path"]).exists():
         return
-    path = Path(_W["cuts_path"])
-    if path.exists():
-        for lo, hi, cols, vals in json.loads(path.read_text(encoding="utf-8")):
-            _W["model"].builder.row(lo, hi, cols, vals)
+    cuts = json.loads(Path(_W["cuts_path"]).read_text(encoding="utf-8"))
+    for row in cuts["model"]:
+        _W["model"].builder.row(*row)
+    _W["twin_rows"] = cuts["twin"]
     _W["cuts_loaded"] = True
+
+
+def _twin() -> Model:
+    """This worker's pulse twin of the model (built on first use), with the master's cuts on it once they exist (R5)."""
+    _load_cuts()
+    if _W.get("twin") is None:
+        _W["twin"] = pulse_twin(_W["model"], _W["balance"])
+    while _W.get("twin_rows"):
+        _W["twin"].builder.row(*_W["twin_rows"].pop(0))
+    return _W["twin"]
 
 
 def _sb_task(splits: list[Split], p: int, s: int, twin: bool = False, basis: tuple | None = None,
              keep: bool = False) -> tuple[Node | None, Node | None]:
     """E12: one strong-branching candidate's two child LPs, on a worker (same model and cuts as the master).
-    twin (E73): solve them on the worker's pulse twin of the model (built on first use; the master only asks for it
-    when no cut rows were shipped).
+    twin (E73): solve them on the worker's pulse twin of the model.
     basis, keep (R2): start both children from the parent's basis instead of the last LP this worker happened to
     solve, and send each child's basis back with it."""
     _load_cuts()
     model: Model = _W["model"]
     if twin:
-        if _W.get("twin") is None:
-            _W["twin"] = pulse_twin(model, _W["balance"])
-        model = _W["twin"]
+        model = _twin()
     if keep:
         model.aux["keep_basis"] = True
     return _lp_node(model, splits + [(p, s, 0)], basis), _lp_node(model, splits + [(p, s, 1)], basis)
@@ -483,9 +495,7 @@ def _dive_task(width: int, deviate: int | None, t0: float, deadline: float) -> d
     once its LP bound reaches the incumbent."""
     model: Model = _W["model"]
     if model.encoding != "pulse":
-        if _W.get("twin") is None:
-            _W["twin"] = pulse_twin(model, _W["balance"])
-        model = _W["twin"]
+        model = _twin()
     start = time.time()
     st, lps = lp_dive(model, _lp_solver(model), width, deviate,
                       lambda b: bool(_W["stop"].value) or time.time() > deadline or b >= _W["best_val"].value)
@@ -915,8 +925,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     lns_max_size (E39): the cap on the number of projects an LNS neighbourhood frees (sizes adapt between 12 and it).
     lns_wait_incumbent (E39): without an incumbent, the LNS workers join the tree until the first schedule appears.
     tree_pulse (E73): solve the tree's LPs (ramp-up, strong branching, re-splits) on the pulse twin of a step model
-        (see pulse_twin): the same bounds for a fraction of the LP work. Ignored with the pulse encoding, and when
-        root cuts are in use (the cut rows are written for the model's own columns).
+        (see pulse_twin): the same bounds for a fraction of the LP work. Ignored with the pulse encoding, and with
+        cut_rounds (those rows are written for the model's own columns). layer_cuts are separated on the twin and
+        written for both encodings (R5).
     tree_basis (E76): every tree LP starts from its parent's optimal basis, which travels with the task, instead of
         from the last LP the worker solved (some other part of the tree; cold for a worker's first LP).
     lazy_rampup (E72): with cold_seed, hold the ramp-up back while the schedule is further than lazy_rampup x rel_gap
@@ -975,7 +986,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     if priority:  # E49: the tree branches on the largest projects first (lazy start-year enumeration, LP-pruned)
         model.aux["priority"] = set(priority)
     lp_model = model  # the model the tree's LPs are solved on
-    if tree_pulse and encoding == "step" and not cut_rounds and not (layer_cuts and inst.layers is not None):
+    if tree_pulse and encoding == "step" and not cut_rounds:
         lp_model = pulse_twin(model, balance)
     if tree_basis:
         lp_model.aux["keep_basis"] = True
@@ -1077,11 +1088,38 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 seeded = lns_workers > 0
                 log.append(f"seed schedule: objective {v:.6f}, built in {time.time() - ts:.2f}s, at "
                            f"{time.time() - t0:.1f}s")
+        shipped: list = []  # cut rows for the workers' models, and for their pulse twins
+        twin_rows: list = []
+
+        def add_layer_cuts() -> None:  # E55: MIR cuts on the shortfall rows
+            from .layers import mir_loop, rows_for
+            bounds, rows = mir_loop(lp_model, layer_cuts)
+            if lp_model is not model:  # R5: separated on the pulse twin (cheaper LPs), then written for the model too
+                twin_rows.extend(rows)
+                rows = rows_for(model, lp_model, rows)
+                for row in rows:
+                    model.builder.row(*row)
+            shipped.extend(rows)
+            log.append(f"shortfall MIR cuts: {len(rows)} in {len(bounds) - 1} rounds, LP {bounds[0]:.6e} -> "
+                       f"{bounds[-1]:.6e}, {time.time() - t0:.1f}s")
+
+        def ship_cuts() -> None:  # infinite bounds as +-1e300 (JSON has no inf); HiGHS reads them as infinite
+            def plain(rows: list) -> list:
+                return [[max(lo, -1e300), min(hi, 1e300), cols, vals] for lo, hi, cols, vals in rows]
+            part = cuts_path.with_suffix(".part")
+            part.write_text(json.dumps({"model": plain(shipped), "twin": plain(twin_rows)}), encoding="utf-8")
+            part.replace(cuts_path)  # a task that starts now sees all of it or nothing
+
+        layered = layer_cuts > 0 and inst.layers is not None
         root = None  # the root node, once something has solved it
         dives: list = []
         dived: list[dict] = []
         beside = lp_dives > 0 and dive_tree and lns_workers > 0 and workers - lns_workers >= 2  # P12
         if lp_dives > 0 and incumbent is None:  # P7: schedules from LP dives, the first while the pool spawns
+            if layered and not cut_rounds and lp_model.encoding == "pulse":  # R5: the dives should pay the shortfall too
+                add_layer_cuts()
+                ship_cuts()
+                layered = False
             root = _lp_node(lp_model, [])
             twin = lp_model if lp_model.encoding == "pulse" else pulse_twin(model, balance)
             plan = dive_plan(lp_dives)
@@ -1111,21 +1149,15 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             lns = [pool.submit(_dive_lns_task, plan[1:], t0, t0 + time_limit, lns_seconds, a) for a in lns_args]
         else:
             lns = [] if (lns_late or lns_pending) else start_lns()
-        shipped: list = []
         if cut_rounds:
             from .cuts import cut_row, root_loop
             bounds, cuts = root_loop(model, cut_rounds)
             shipped += [cut_row(model, c) for c in cuts]
             log.append(f"root cuts: {len(cuts)} in {len(bounds) - 1} rounds, LP {bounds[0]:.6e} -> {bounds[-1]:.6e}")
-        if layer_cuts and inst.layers is not None:  # E55: MIR cuts on the shortfall rows
-            from .layers import mir_loop
-            bounds, rows = mir_loop(model, layer_cuts)
-            shipped += rows
-            log.append(f"shortfall MIR cuts: {len(rows)} in {len(bounds) - 1} rounds, LP {bounds[0]:.6e} -> "
-                       f"{bounds[-1]:.6e}")
-        if cut_rounds or layer_cuts:  # infinite bounds as +-1e300 (JSON has no inf); HiGHS reads them as infinite
-            cuts_path.write_text(json.dumps([[max(lo, -1e300), min(hi, 1e300), cols, vals]
-                                             for lo, hi, cols, vals in shipped]), encoding="utf-8")
+        if layered:
+            add_layer_cuts()
+        if cut_rounds or layered:
+            ship_cuts()
         if dived and not beside:  # P7: hold the ramp-up until the dives are in, or one of them already certifies
             best_dive, open_dives = best_val.value, list(dives)
             while open_dives and time.time() - t0 < time_limit and not (cancel is not None and cancel.is_set()):

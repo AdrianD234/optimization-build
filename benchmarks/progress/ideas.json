@@ -132,13 +132,13 @@
    "updated": "2026-12-23"
   },
   {
-   "id": "R5", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "R1", "experiment": null,
+   "id": "R5", "lane": "P", "status": "testing", "tier": 1, "option": "tree_pulse", "parent": "R1", "experiment": "E88",
    "title": "The pulse tree for models with shortfall cuts",
    "hypothesis": "With the layers the tree falls back to the slow step LPs, because the MIR cut rows are written for the step columns; its ramp-up takes 6-14 s in the stored E54 runs.",
-   "change": "Separate the cuts on the pulse twin (cheaper LPs) and write each one in both encodings.",
+   "change": "The cuts are separated on the pulse twin and written in both encodings, so `tree_pulse` and `tree_basis` work with the layers. LP dives start after the cuts.",
    "assumptions": "The cut rows do not undo the pulse form's advantage: there are 4-36 of them.",
    "drop_rule": "The tree's LP work does not fall by half on the layered instances, one core.",
-   "result": "Waits for P14.",
+   "result": "In the solver; exactness tested against brute force. One-core count running.",
    "counter_example": null,
    "updated": "2026-12-23"
   },
@@ -154,14 +154,14 @@
    "updated": "2026-12-23"
   },
   {
-   "id": "P12", "lane": "P", "status": "testing", "tier": 2, "option": "dive_tree", "parent": "P7", "experiment": "E85",
+   "id": "P12", "lane": "P", "status": "dropped", "tier": 2, "option": "dive_tree", "parent": "P7", "experiment": "E85",
    "title": "Hand over from the dives to the tree by progress, not after the last dive",
    "hypothesis": "The tree waits for all 20 dives. It could run while the last ones finish, or start once more dives stop paying.",
    "change": "`dive_tree`: the LNS workers make the dives and then go on to LNS; the tree has its own workers from the start and prunes against the live schedule.",
    "assumptions": "The tree does not slow the dive that ends up best, which often arrives last.",
    "drop_rule": "Under 5% off the shifted geometric mean in a timed screen.",
-   "result": "Stored timed runs with dives (one or two seeds): the best dive is usually the last to end, so stopping early saves little (1.3-1.7 s of 8 on s2000_P50, 4.5-4.9 s on cfadsds_P95, about 0 elsewhere). Overlapping the tree could hide its own 0.4-3.8 s, up to a fifth of the short solves. On the hard scenarios it also brings the leaves' schedules, which P11 needs, 5-15 s sooner. In the solver, timed screen queued (e85_screen).",
-   "counter_example": null,
+   "result": "Stored timed runs with dives (one or two seeds): the best dive is usually the last to end, so stopping early saves little (1.3-1.7 s of 8 on s2000_P50, 4.5-4.9 s on cfadsds_P95, about 0 elsewhere). Overlapping the tree could hide its own 0.4-3.8 s, up to a fifth of the short solves. On the hard scenarios it also brings the leaves' schedules, which P11 needs, 5-15 s sooner. Timed, 19 of 22 runs, compared with the same dives before the tree: at 0.5% s2000_P50 16.7 s against 8-9 s, s1750_P50 17.1 s (disturbed) against 9-10 s, no gain on the CFADS ones; at 1% s1750_P50 and s1750_P95 slower too. Fails its rule.",
+   "counter_example": "The tree reaches its 24 leaves in 3-6 s, before a good dive is in, so nothing is pruned (0-2 nodes against up to 66) and the workers then solve leaves that a finished dive would have made unnecessary.",
    "updated": "2026-12-22"
   },
   {
