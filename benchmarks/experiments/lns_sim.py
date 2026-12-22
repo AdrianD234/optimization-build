@@ -2,7 +2,7 @@
 
     python benchmarks/experiments/lns_sim.py run <name> --scenarios s2000_P50,cfadsds_P50 --seeds 0,1
            --policies '{"base": {}, "sub": {"sub_gap": 0.2}, "cross": {"sub_gap": 0.2, "cross": 8}}'
-           [--workers 12] [--horizon 30] [--target 0.005] [--start seed|<level, e.g. 0.01>] [--jobs 3]
+           [--workers 12] [--horizon 30] [--target 0.005] [--start seed|dives|<level, e.g. 0.01>] [--jobs 3]
     python benchmarks/experiments/lns_sim.py table <name> [--base base]
 
 The real solver runs 12 LNS workers around one shared incumbent; what they find depends on who finishes first, so a
@@ -47,6 +47,9 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     """One simulated LNS race. policy: sub_gap (share, 0 = exact), cross (ring size, 0 = off), merge (bool),
     max_size (45), sub_limit (3.0 s), alns (True), big (True), score ("win" as the solver does it: a win scores 10
     however long it took; "rate": a neighbourhood kind is chosen in proportion to its recent gain per CPU-second),
+    With start "dives" (P8; the schedules E79 stored, best first): dive_ring (n: the next n dives start in the crossover
+    ring), islands (n) with island_s: until that virtual second worker w improves dive w mod n and only its group's
+    schedule; the groups then join the best one, and their schedules enter the ring.
     big_mult (3: the big-project neighbourhood's time limit as a multiple of sub_limit)."""
     from capopt import instance as I
     from capopt.evaluate import evaluate, objective
@@ -66,8 +69,14 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
         bound = ramp_up(last_year_model(inst, L, "step", "cumulative"), 24, np.inf, 4)[0][0].bound
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({"bound": bound, "L": L, "leaves": 24, "sb_candidates": 4}), encoding="utf-8")
+    dives: list[np.ndarray] = []
     if start == "seed":
         inc = quick_seed(inst, L)
+    elif start == "dives":
+        rec = json.loads((CPO / "results" / "e79_dive" / f"{sc}.json").read_text(encoding="utf-8"))
+        ok = sorted((d for d in rec["dives"] if d["feasible"]), key=lambda d: d["objective"])
+        dives = [np.array(d["starts"], dtype=np.int64) for d in ok]
+        inc = dives[0]
     else:  # a stored cold trace's first incumbent within this distance of the reference
         lines = (CPO / "results" / "final_presets" / f"{sc}__p05__cold__seed0.trace.jsonl").read_text().splitlines()
         objs = [e for e in map(json.loads, lines) if "obj" in e]
@@ -84,6 +93,10 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     n_kinds = base_kinds + big + (ring_size > 0)
     cross_kind = n_kinds - 1 if ring_size > 0 else -1
     ring: list[np.ndarray] = []  # newest last
+    if dives and ring_size:  # best dive newest: the crossover adds partners newest first
+        ring = dives[1:1 + int(policy.get("dive_ring", 0))][::-1][-ring_size:]
+    islands, island_s = min(len(dives), int(policy.get("islands", 0))), float(policy.get("island_s", 0.0))
+    own = [[d, objective(inst, d)] for d in dives[:islands]]  # each group's schedule and its value
     W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(25, max_size), "weights": np.ones(n_kinds),
           "pending": None, "tries": 0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
           "seen": np.zeros(n_kinds, dtype=bool)} for w in range(workers)]
@@ -105,7 +118,9 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
                 if ring_size:
                     ring.append(st)
                     del ring[:-ring_size]
-                if inc_val < cur_val:
+                if own and obj < own[w % islands][1]:
+                    own[w % islands] = [st, obj]
+                if inc_val < cur_val and not (own and t < island_s):
                     stats["late"] += 1
                     if merge:
                         both = replay_moves(cur, st, inc)
@@ -137,7 +152,13 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
             done_at = t
         if t >= horizon or done_at is not None:
             continue
+        if own and t >= island_s:  # the groups join
+            if ring_size:
+                ring = (ring + [st for st, _ in sorted(own, key=lambda o: -o[1])])[-ring_size:]
+            own = []
         rng, size, cur, cur_val = me["rng"], me["size"], inc.copy(), inc_val
+        if own:
+            cur, cur_val = own[w % islands][0].copy(), own[w % islands][1]
         kind = int(rng.choice(n_kinds, p=me["weights"] / me["weights"].sum())) if alns else int(rng.integers(n_kinds))
         limit, span = sub_limit, None
         if kind == cross_kind:
