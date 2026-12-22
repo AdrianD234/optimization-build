@@ -407,7 +407,7 @@ def _lower_priority() -> None:
 
 def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_path=None, rel_gap=1e-9, live=None,
           steal=None, proof_options=None, low_priority=False, primal_options=None, priority=None, gbound=None,
-          ring=None, second=None):
+          ring=None, second=None, dive_next=None):
     if low_priority:
         _lower_priority()
     model = last_year_model(I.load(name), L, encoding, balance)
@@ -416,7 +416,7 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
               cuts_loaded=False, rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
               primal_options=primal_options or {}, gbound=gbound, ring=ring, second=second,
-              balance=balance)
+              dive_next=dive_next, balance=balance)
 
 
 def _load_cuts() -> None:
@@ -779,6 +779,23 @@ def _lns_task(seconds: float, seed: int, t0: float, sub_limit: float = 3.0, big:
             "kinds": [(int(a), int(b), float(c), float(d)) for a, b, c, d in zip(k_tries, k_wins, k_secs, k_gain)]}
 
 
+def _dive_lns_task(plan: list[tuple[int, int | None]], t0: float, deadline: float, seconds: float,
+                   lns_args: tuple) -> dict:
+    """P12: dives while there are any left (the workers share one counter), then LNS on the same worker."""
+    found, dived = [], []
+    while not _W["stop"].value and time.time() < deadline:
+        with _W["lock"]:
+            i = int(_W["dive_next"].value)
+            _W["dive_next"].value = i + 1
+        if i >= len(plan):
+            break
+        d = _dive_task(*plan[i], t0, deadline)
+        found += d.pop("found")
+        dived.append(d)
+    r = _lns_task(max(0.0, min(seconds, deadline - time.time())), *lns_args)
+    return dict(r, found=found + r["found"], dives=dived)
+
+
 def crossover_span(cur: np.ndarray, recent: np.ndarray, max_free: int = 120) -> tuple[np.ndarray, np.ndarray] | None:
     """E71: per project, the earliest and latest start over the incumbent `cur` and the schedules in `recent` (newest
     first). Schedules are added while at most `max_free` projects end up with more than one start; None if no
@@ -850,7 +867,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    layer_cuts: int = 0, cold_seed: bool = False, lns_merge: bool = False,
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
                    tree_pulse: bool = False, tree_basis: bool = False,
-                   lp_dives: int = 0, lns_restart: float = 0.0) -> ParallelResult:
+                   lp_dives: int = 0, lns_restart: float = 0.0,
+                   dive_tree: bool = False) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -917,6 +935,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         ramp-up: the first by the master while the pool spawns, the others on the workers, ahead of the LNS tasks. The
         ramp-up waits for them (idle work meanwhile) and never starts if a dive is within rel_gap of the root bound.
         As with cold_seed, LNS then starts at once and the ramp-up prunes against the live incumbent. 0 = off.
+    dive_tree (P12, E85): with lp_dives, start the ramp-up right after the master's own dive instead of after the last
+        one. The LNS workers make the other dives, each going on to LNS when none is left, and the tree keeps its own
+        workers. The ramp-up prunes against the live incumbent, so a dive that certifies still ends it at once.
     lns_restart (P11, E84): change the schedule LNS works on when it stalls: when this many seconds gained less than a
         tenth of what the schedule still lacks for the certificate. LNS then moves to the best schedule the leaves have
         found that was not good enough to be the incumbent, and returns to the best one if it stalls there too or as
@@ -1000,7 +1021,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                                          str(cuts_path) if (cut_rounds or layer_cuts) else None, rel_gap, live,
                                          steal,
                                          proof_options, low_priority, primal_options, priority, gbound,
-                                         ring, second))
+                                         ring, second, ctx.Value("q", 0, lock=False) if dive_tree else None))
     try:
         warm = [pool.submit(_noop) for _ in range(workers)]  # start spawning now; the master works meanwhile
         ready: list[float] = []  # when each start-up task finished (about when the workers came up)
@@ -1022,11 +1043,12 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 return _finish(best_val, best_starts, closed, trace, t0, leaves, pruned, log, resplits, rel_gap)
         # LNS starts now, from the quick try's incumbent, while the master still builds cuts and the ramp-up tree
         # (on the 233-project CPO models the ramp-up alone takes ~40 s; LNS reaches 1% within ~8 s of starting)
+        lns_args = [(1000 + i + 7919 * seed, t0, 3.0, lns_big, lns_patience, lns_alns, lns_rins, lns_max_size,
+                     lns_merge, lns_sub_gap, lns_cross > 0) for i in range(lns_workers)]
+
         def start_lns() -> list:  # E37: LNS stops at the solve's time limit too
             secs = max(0.0, min(lns_seconds, time_limit - (time.time() - t0)))
-            return [pool.submit(_lns_task, secs, 1000 + i + 7919 * seed, t0, 3.0, lns_big, lns_patience, lns_alns,
-                                lns_rins, lns_max_size, lns_merge, lns_sub_gap, lns_cross > 0)
-                    for i in range(lns_workers)]
+            return [pool.submit(_lns_task, secs, *a) for a in lns_args]
         if lns_first > 0 and best_val.value < np.inf:  # E24: every worker on LNS first, then the ramp-up
             burst = [pool.submit(_lns_task, lns_first, 5000 + i + 7919 * seed, t0, 3.0, lns_big, None, lns_alns)
                      for i in range(workers)]
@@ -1056,6 +1078,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         root = None  # the root node, once something has solved it
         dives: list = []
         dived: list[dict] = []
+        beside = lp_dives > 0 and dive_tree and lns_workers > 0 and workers - lns_workers >= 2  # P12
         if lp_dives > 0 and incumbent is None:  # P7: schedules from LP dives, the first while the pool spawns
             root = _lp_node(lp_model, [])
             twin = lp_model if lp_model.encoding == "pulse" else pulse_twin(model, balance)
@@ -1075,13 +1098,17 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 log.append(f"lp dives: the first ({lps} LPs) is {(best_val.value - root.bound) / abs(best_val.value):.2%} "
                            f"above the root bound at {time.time() - t0:.1f}s: no tree needed")
                 return _finish(best_val, best_starts, closed, trace, t0, leaves, pruned, log, resplits, rel_gap)
-            dives = [pool.submit(_dive_task, w, d, t0, t0 + time_limit) for w, d in plan[1:]]
+            if not beside:
+                dives = [pool.submit(_dive_task, w, d, t0, t0 + time_limit) for w, d in plan[1:]]
             seeded = lns_workers > 0
         lns_late = lns_after_rampup and not seeded
         # E39: with no incumbent yet, LNS has nothing to work on: give its workers to the tree until one exists
         lns_pending = (lns_wait_incumbent and not lns_late and not dives and best_val.value == np.inf
                        and lns_workers > 0)
-        lns = [] if (lns_late or lns_pending) else start_lns()
+        if beside and dived:  # P12: the LNS workers make the other dives first
+            lns = [pool.submit(_dive_lns_task, plan[1:], t0, t0 + time_limit, lns_seconds, a) for a in lns_args]
+        else:
+            lns = [] if (lns_late or lns_pending) else start_lns()
         shipped: list = []
         if cut_rounds:
             from .cuts import cut_row, root_loop
@@ -1097,7 +1124,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         if cut_rounds or layer_cuts:  # infinite bounds as +-1e300 (JSON has no inf); HiGHS reads them as infinite
             cuts_path.write_text(json.dumps([[max(lo, -1e300), min(hi, 1e300), cols, vals]
                                              for lo, hi, cols, vals in shipped]), encoding="utf-8")
-        if dived:  # P7: hold the ramp-up until the dives are in, or one of them already certifies
+        if dived and not beside:  # P7: hold the ramp-up until the dives are in, or one of them already certifies
             best_dive, open_dives = best_val.value, list(dives)
             while open_dives and time.time() - t0 < time_limit and not (cancel is not None and cancel.is_set()):
                 if best_val.value < best_dive:
@@ -1227,6 +1254,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             for f in [f for f in lns if f.done()]:
                 lns.remove(f)
                 trace.extend(f.result()["found"])
+                dived += f.result().get("dives", [])
                 log.append(f"lns: {f.result()['tries']} sub-MIPs, {f.result()['wins']} improvements")
                 lns_kinds.append(f.result().get("kinds", []))
                 late_wins += (f.result()["wins"], *f.result().get("late", (0, 0, 0)))
@@ -1392,10 +1420,15 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             trace.extend(f.result()["found"])
         for f in lns:  # the tree finished first: stop and collect the LNS workers
             r = f.result()
+            dived += r.get("dives", [])
             trace.extend(r["found"])
             log.append(f"lns: {r['tries']} sub-MIPs, {r['wins']} improvements")
             lns_kinds.append(r.get("kinds", []))
             late_wins += (r["wins"], *r.get("late", (0, 0, 0)))
+        if beside and dived:
+            log.append(f"lp dives beside the tree: {len(dived)} of {lp_dives} ended, "
+                       f"{sum(d['objective'] < np.inf for d in dived)} with a schedule, {sum(d['lps'] for d in dived)} "
+                       f"LPs, {sum(d['seconds'] for d in dived):.1f} worker-seconds")
         if late_wins[0]:  # E69: how many improving sub-MIPs finished behind a moved incumbent
             log.append(f"lns late wins: {late_wins[1]} of {late_wins[0]} improvements finished after the incumbent "
                        f"moved; {late_wins[2]} merged into it, {late_wins[3]} thrown away")

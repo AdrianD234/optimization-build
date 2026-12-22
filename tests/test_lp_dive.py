@@ -93,6 +93,30 @@ def test_preset_with_dives_keeps_the_certificate_honest(tmp_path, preset, gap):
     assert r.objective - r.dual_bound <= gap * abs(r.objective) + 1e-9
 
 
+@pytest.mark.parametrize("seed", [3, 5, 7])
+def test_a_tree_beside_the_dives_matches_brute_force(tmp_path, seed):
+    raw = S.tiny(6, 9, 100, seed, True, 0.8, 1.0)
+    path = write_instance(tmp_path, raw)
+    bf, _ = S.brute_force(I.from_dict(raw))
+    r = solver.solve(str(path), workers=4, time_limit=60, n_leaves=6, quick_seconds=0.0, lns_workers=2, lns_seconds=3.0,
+                     slice_seconds=1.0, tree_pulse=True, tree_basis=True, lp_dives=6, dive_tree=True, lns_restart=0.05,
+                     lns_cross=4)
+    assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
+    assert any("lp dives beside the tree" in line for line in r.log)
+
+
+@pytest.mark.parametrize("preset,gap", [("1pct", 1e-2), ("0.5pct", 5e-3)])
+def test_a_preset_with_the_tree_beside_the_dives_stays_honest(instances, preset, gap):
+    inst = instances["P100_growth_penalised"]
+    r = P.solve_parallel(inst.name, inst.min_last_year(), 4, rel_gap=gap, time_limit=25.0, n_leaves=8, slice_seconds=2.0,
+                         lns_workers=2, lns_seconds=25.0, lns_alns=True, tree_pulse=True, tree_basis=True, sb_candidates=2,
+                         lp_dives=6, dive_tree=True)
+    ev = evaluate(inst, r.starts)
+    assert ev["feasible"] and ev["objective"] == pytest.approx(r.objective, rel=1e-9)
+    assert r.dual_bound <= r.objective + 1e-9 * abs(r.objective)
+    assert not r.proven or r.objective - r.dual_bound <= gap * abs(r.objective) + 1e-6
+
+
 def test_a_certifying_first_dive_builds_no_tree(tmp_path, monkeypatch):
     """At a target gap the first dive already meets, the ramp-up must never run."""
     raw = S.tiny(6, 9, 100, 3, True, 0.8, 1.0)
