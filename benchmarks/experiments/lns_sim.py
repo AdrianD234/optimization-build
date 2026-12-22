@@ -45,7 +45,8 @@ def _arg(flag: str, default: str) -> str:
 def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: float = 30.0, target: float = 5e-3,
              start: str = "seed") -> dict:
     """One simulated LNS race. policy: sub_gap (share, 0 = exact), cross (ring size, 0 = off), merge (bool),
-    size0 (25, projects freed at the start), max_size (45), sub_limit (3.0 s), alns (True), big (True), score ("win" as the solver does it: a win scores 10
+    size0 (25, projects freed at the start), max_size (45),
+    sub_limit (3.0 s), alns (True), big (True), score ("win" as the solver does it: a win scores 10
     however long it took; "rate": a neighbourhood kind is chosen in proportion to its recent gain per CPU-second),
     With start "dives" (P8; the schedules E79 stored, best first): dive_ring (n: the next n dives start in the crossover
     ring), islands (n) with island_s: until that virtual second worker w improves dive w mod n and only its group's
@@ -97,7 +98,8 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
         ring = dives[1:1 + int(policy.get("dive_ring", 0))][::-1][-ring_size:]
     islands, island_s = min(len(dives), int(policy.get("islands", 0))), float(policy.get("island_s", 0.0))
     own = [[d, objective(inst, d)] for d in dives[:islands]]  # each group's schedule and its value
-    W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(int(policy.get("size0", 25)), max_size), "weights": np.ones(n_kinds),
+    W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(int(policy.get("size0", 25)), max_size),
+          "weights": np.ones(n_kinds),
           "pending": None, "tries": 0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
           "seen": np.zeros(n_kinds, dtype=bool)} for w in range(workers)]
     trace = [(0.0, inc_val)]
