@@ -51,7 +51,11 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     With start "dives" (P8; the schedules E79 stored, best first): dive_ring (n: the next n dives start in the crossover
     ring), islands (n) with island_s: until that virtual second worker w improves dive w mod n and only its group's
     schedule; the groups then join the best one, and their schedules enter the ring.
-    big_mult (3: the big-project neighbourhood's time limit as a multiple of sub_limit)."""
+    big_mult (3: the big-project neighbourhood's time limit as a multiple of sub_limit).
+    restart (P11; "all" or "half", default off): when the search stalls, these workers start again from the quick
+    schedule (as cold_seed does) and improve that one; the best schedule so far is kept, and everybody works on the
+    second one once it is better. A stall: over the last restart_check (5) virtual seconds the schedule gained less
+    than restart_share (0.1) of what it still lacks for the certificate. restart_at: restart at this second instead."""
     from capopt import instance as I
     from capopt.evaluate import evaluate, objective
     from capopt.formulation import last_year_model
@@ -102,6 +106,11 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
           "weights": np.ones(n_kinds),
           "pending": None, "tries": 0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
           "seen": np.zeros(n_kinds, dtype=bool)} for w in range(workers)]
+    restart, restart_at = str(policy.get("restart", "")), policy.get("restart_at")
+    check, share = float(policy.get("restart_check", 5.0)), float(policy.get("restart_share", 0.1))
+    second: dict | None = None  # P11: the restarted search's schedule, its value and its own crossover ring
+    restarted = joined = None  # when the second search began, and when it overtook
+    second_trace: list[tuple[float, float]] = []
     trace = [(0.0, inc_val)]
     stats = {"tries": 0, "wins": 0, "late": 0, "merged": 0, "lost": 0, "cpu": 0.0,
              "kinds": [[0, 0, 0.0, 0.0] for _ in range(n_kinds)]}  # tries, wins, CPU s, own gain in basis points
@@ -112,10 +121,30 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
         t, w = heapq.heappop(events)
         me = W[w]
         if me["pending"] is not None:  # this worker's sub-MIP finishes now: apply it to the incumbent of this moment
-            st, obj, cur, cur_val, kind, status, secs = me["pending"]
+            st, obj, cur, cur_val, kind, status, secs, on = me["pending"]
             me["pending"] = None
             won = st is not None and obj < cur_val - 1e-9 * abs(cur_val)
-            if won:
+            if won and on is not None and on is second:
+                stats["wins"] += 1
+                if ring_size:
+                    on["ring"] = (on["ring"] + [st])[-ring_size:]
+                if on["val"] < cur_val:
+                    stats["late"] += 1
+                    if merge:
+                        both = replay_moves(cur, st, on["starts"])
+                        both_val = objective(inst, both)
+                        if both_val < min(obj, on["val"]):
+                            st, obj = both, both_val
+                            stats["merged"] += 1
+                    stats["lost"] += obj >= on["val"]
+                if obj < on["val"]:
+                    on["starts"], on["val"] = st, obj
+                    on["trace"].append((round(t, 3), (obj - ref) / abs(ref)))
+                if obj < inc_val:  # it overtook: one search again
+                    inc, inc_val = st, obj
+                    trace.append((t, obj))
+                    ring, second, joined = on["ring"], None, t
+            elif won:
                 stats["wins"] += 1
                 if ring_size:
                     ring.append(st)
@@ -158,13 +187,24 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
             if ring_size:
                 ring = (ring + [st for st, _ in sorted(own, key=lambda o: -o[1])])[-ring_size:]
             own = []
+        if restart and restarted is None:
+            before = next(v for s, v in reversed(trace) if s <= max(0.0, t - check))
+            left = inc_val - bound - target * abs(inc_val)
+            if (t >= float(restart_at)) if restart_at is not None else (t >= check and before - inc_val < share * left):
+                fresh = quick_seed(inst, L)
+                second = {"starts": fresh, "val": objective(inst, fresh), "ring": [], "trace": []}
+                restarted, second_trace = t, second["trace"]
         rng, size, cur, cur_val = me["rng"], me["size"], inc.copy(), inc_val
+        on = second if second is not None and (restart == "all" or w % 2) else None
+        if on is not None:
+            cur, cur_val = on["starts"].copy(), on["val"]
+        partners = on["ring"] if on is not None else ring
         if own:
             cur, cur_val = own[w % islands][0].copy(), own[w % islands][1]
         kind = int(rng.choice(n_kinds, p=me["weights"] / me["weights"].sum())) if alns else int(rng.integers(n_kinds))
         limit, span = sub_limit, None
         if kind == cross_kind:
-            span = crossover_span(cur, np.array(ring[::-1])) if ring else None
+            span = crossover_span(cur, np.array(partners[::-1])) if partners else None
             if span is None:
                 kind = 1
         if span is not None:
@@ -219,7 +259,7 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
                 obj = objective(inst, st)
         secs = time.process_time() - c0
         stats["cpu"] += secs
-        me["pending"] = (st, obj, cur, cur_val, kind, status, secs)
+        me["pending"] = (st, obj, cur, cur_val, kind, status, secs, on)
         heapq.heappush(events, (t + max(secs, 1e-3), w))
     rel = lambda v: (v - ref) / abs(ref)  # noqa: E731
     reach = {str(q): next((round(t, 2) for t, v in trace if rel(v) <= q), None) for q in (0.05, 0.02, 0.01, 0.005, 0.003)}
@@ -227,6 +267,7 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
             "start": start, "start_gap": rel(trace[0][1]), "bound_gap": (ref - bound) / abs(ref),
             "seconds_to_target": done_at, "final_gap_to_reference": rel(inc_val),
             "final_gap_to_bound": (inc_val - bound) / abs(inc_val), "reach": reach, "stats": stats,
+            "restarted": restarted, "overtook": joined, "second_trace": second_trace,
             "trace": [(round(t, 3), rel(v)) for t, v in trace]}
 
 

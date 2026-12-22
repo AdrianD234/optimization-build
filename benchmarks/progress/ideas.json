@@ -121,14 +121,25 @@
    "updated": "2026-12-22"
   },
   {
-   "id": "P10", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": "E83",
+   "id": "P11", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": "E84",
+   "title": "When the search from a dive stalls, search again from a rough schedule",
+   "hypothesis": "The dive's schedule is a deep local optimum. A rough schedule is worse, but the search from it does not end in the same place: on cfadsds_P95 at 0.5% the seeded arm certified in 33 s and two arms starting from tree leaves in 28 s, one run each.",
+   "change": "`lns_sim.py` policies `restart`: a stall is 5 s that gain under a tenth of what the certificate still lacks. Then all or half of the workers restart from the quick schedule; the best schedule is kept, and the two searches join once the second overtakes. Control: half on each from the start.",
+   "assumptions": "Those three runs were not lucky: another seeded arm (lazy) did not certify in 90 s.",
+   "drop_rule": "The schedule good enough for the 0.5% certificate not reached within 45 virtual seconds on both seeds.",
+   "result": "Simulation queued.",
+   "counter_example": null,
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "P10", "lane": "P", "status": "dropped", "tier": 1, "option": null, "parent": "P7", "experiment": "E83",
    "title": "Wider neighbourhoods when LNS stalls on a good schedule",
    "hypothesis": "A dive ends in a schedule that is optimal for every neighbourhood of 25-45 projects; the escapes seen change 170 or more.",
    "change": "`lns_sim.py` with 60-120 freed projects and 8 s per sub-MIP, with and without early stopping, from the stored best dive.",
    "assumptions": "HiGHS still improves a 60-120 project sub-MIP within 8 s.",
    "drop_rule": "Not at least 0.05 points closer to the reference than the plain policy after 20 virtual seconds on both seeds.",
-   "result": "Simulation running.",
-   "counter_example": null,
+   "result": "Simulation, cfadsds_P95, seeds 0 and 1, distance from the reference after 20 virtual seconds: 0.49% and 0.42% wide, 0.35% and 0.49% wide with early stopping, 0.36% and 0.35% with the usual sizes. No gain.",
+   "counter_example": "The usual sizes ended closer on three of the four comparisons.",
    "updated": "2026-12-22"
   },
   {
