@@ -878,7 +878,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
                    tree_pulse: bool = False, tree_basis: bool = False,
                    lp_dives: int = 0, lns_restart: float = 0.0,
-                   dive_tree: bool = False, lns_refill: bool = False) -> ParallelResult:
+                   dive_tree: bool = False, lns_refill: bool = False,
+                   lns_stay: bool = False) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -956,6 +957,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         found that was not good enough to be the incumbent, and returns to the best one if it stalls there too or as
         soon as it gets ahead. With lp_dives, cutoff_after then counts from the end of the ramp-up: a leaf with a cutoff
         reports only schedules better than the incumbent. The incumbent itself is never given up. 0 = off.
+    lns_stay (P17, E92): with lns_restart, a stall of the second search sends LNS back to the best schedule only if that
+        one has gained at least 0.01% since LNS stalled on it; otherwise LNS stays where it is.
     lns_rins (E39): LNS also uses the LP-disagreement neighbourhood (see _lns_task).
     lns_alns (E20): adaptive neighbourhood selection in LNS (see _lns_task). The log totals tries/wins/seconds per kind.
     layer_cuts (E55): rounds of MIR cuts on the shortfall rows at the root (layers.mir_loop), shipped to the workers.
@@ -1278,7 +1281,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         cutoff_from = time.time() if second is not None and dived else t0
         turn, since = 0, [(t_ramp, val_ramp)]  # P11: whose turn it is, and that schedule's value over time
         hungry = False  # P13: LNS has stalled and no leaf's schedule is waiting
-        refills = 0
+        refills = stays = 0
+        left_at = np.inf  # P17: the best schedule's value when LNS last stalled on it
         while heap or any(not groups[rv[6]]["closed"] for rv in running.values()):
             if cancel is not None and cancel.is_set():
                 log.append(f"cancelled at {time.time() - t0:.1f}s")
@@ -1389,11 +1393,14 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                            and then - v < 0.1 * (v - rel_gap * abs(v) - bound_now))
                 refills += lns_refill and stalled and not hungry and not turn % 2 and second[0].value == np.inf
                 hungry = lns_refill and stalled and not turn % 2 and second[0].value == np.inf
+                if lns_stay and stalled and turn % 2 and best_val.value > left_at - 1e-4 * abs(left_at):
+                    stays, since, stalled = stays + 1, [], False  # nothing new where LNS came from: go on here
                 if stalled and not hungry:
                     with lock:
                         if _turn(second, ring, turn):
                             log.append(f"lns restart: stalled at {v:.6e} after {now - t0:.1f}s, moved to "
                                        f"{best_val.value if turn % 2 else second[0].value:.6e}")
+                            left_at = left_at if turn % 2 else v
                             turn, since = turn + 1, []
             for fut in done:
                 b, splits, sl, sliced, slot, started, g = running.pop(fut)
@@ -1467,6 +1474,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             late_wins += (r["wins"], *r.get("late", (0, 0, 0)))
         if refills:
             log.append(f"lns restart: stalled {refills} times with no other schedule to move to")
+        if stays:
+            log.append(f"lns restart: stayed with the second search {stays} times when it stalled")
         if beside and dived:
             log.append(f"lp dives beside the tree: {len(dived)} of {lp_dives} ended, "
                        f"{sum(d['objective'] < np.inf for d in dived)} with a schedule, {sum(d['lps'] for d in dived)} "

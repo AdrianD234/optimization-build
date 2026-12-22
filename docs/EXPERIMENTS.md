@@ -1870,6 +1870,21 @@ A solve handles one last year at a time. The main one gets the dives, the tree a
 
 `year_trees=seconds` (off by default) gives all of them an LP tree at once, one core each, on the pulse model with each LP started from its parent's basis.
 
+* **One core** (`year_trees.py`, at most 20 s per year, incumbent 0.6 times the gap off the reference, 4 branching candidates; other programs busy):
+
+| Scenario | Gap | Years left | Settled | CPU s, slowest year | CPU s, all years |
+|---|---|---|---|---|---|
+| s1500_P50 | 1% | 10 | 10 | 8.0 | 32 |
+| s1500_P50 | 0.5% | 19 | 18 (the last one 0.006% short) | 20 | 200 |
+| s1500_P50high | 1% | 11 | 11 | 3.2 | 28 |
+| s1500_P50high | 0.5% | 19 | 17 (0.002% short) | 20 | 218 |
+| s2000_P50, s2000_P50high | 0.5% | 1 | 1 | 0.5-0.8 | |
+| cfadsds_P95, cfadsds_P95high | 0.5% | 1 | 1 | 3.2-5.0 | |
+| the other 6; and at 1% all but the s1500 pair | | 0 | | | |
+
+* Branching on the first candidate instead of the best of 4 settles only 13 and 7 of the 19 years at 0.5%, and is a little faster (1.9-3.3 s) on the two cfadsds cases.
+* **Next**: 18 timed runs with `year_trees=30`.
+
 ### E87-E88: the new cold start with the fairness layers (P14, R5)
 
 The screens above use the scenarios without layers. With activity-class and regional fairness on, a cold certificate takes about twice as long (E54), and two of the new parts did not reach those models: the tree fell back to the step LPs whenever the shortfall cuts (E55) were on, because the cut rows were written for the step columns, and the dives ran without those cuts.
@@ -1898,4 +1913,17 @@ The screens above use the scenarios without layers. With activity-class and regi
 | cfadsds_P95 | both | 2.10% | 1.50% |
 | s1750_P50 | both | 1.56% | 1.54% |
 
-* **Next**: 32 timed runs of the preset against dives with restarts on these eight cases, 1% and 0.5%. Drop rule: under 5% better on the shifted geometric mean, or a case more than 20% slower.
+* **Timed** (one seed, 120 s limit, seconds, * = load-tagged; dives, early stopping, crossover, restarts and `lns_refill` against the preset; drop rule: under 5% better on the shifted geometric mean, or a case more than 20% slower):
+
+| Scenario | Layers | 1%: preset | 1%: new | 0.5%: preset | 0.5%: new |
+|---|---|---|---|---|---|
+| s2000_P50 | class | 23.4 | 9.7* | 41.3 | 11.1* |
+| s2000_P50 | region | 21.6* | 5.4 | 51.9* | 22.3* |
+| s2000_P50 | both | 45.7* | 18.6* | 66.9 | 20.1 |
+| cfadsds_P50 | class | 28.2 | 4.2 | 32.7 | 8.6 |
+| cfadsds_P50 | region | 33.5 | 14.4 | 35.8 | 14.7 |
+| cfadsds_P50 | both | 32.4 | 11.2 | to come | 15.5 |
+| cfadsds_P95 | both | **77.2** | **>120 (1.35% left)** | to come | >120 (1.67%) |
+| s1750_P50 | both | >120* (1.21%) | to come | >120* (1.28%) | >120* (0.57%) |
+
+* **Two to seven times faster on the twelve comparable runs of the first six cases, but cfadsds_P95 with both layers fails the rule.** The best dive is 1.5% above the root bound, LNS stops at 1.67% within seconds, and every other schedule it was sent to was given up again. P15 (tighten the stopping gap), P16 (exchange two big projects) and P17 (do not go back to the stuck schedule) look for a way out.

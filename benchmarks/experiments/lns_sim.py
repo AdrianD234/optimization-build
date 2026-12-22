@@ -2,7 +2,8 @@
 
     python benchmarks/experiments/lns_sim.py run <name> --scenarios s2000_P50,cfadsds_P50 --seeds 0,1
            --policies '{"base": {}, "sub": {"sub_gap": 0.2}, "cross": {"sub_gap": 0.2, "cross": 8}}'
-           [--workers 12] [--horizon 30] [--target 0.005] [--start seed|dives|<level, e.g. 0.01>] [--jobs 3]
+           [--workers 12] [--horizon 30] [--target 0.005] [--jobs 3]
+           [--start seed|dives|<level, e.g. 0.01>|run:<screen>/<label>@<seconds>]
     python benchmarks/experiments/lns_sim.py table <name> [--base base]
 
 The real solver runs 12 LNS workers around one shared incumbent; what they find depends on who finishes first, so a
@@ -51,6 +52,8 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     With start "dives" (P8; the schedules E79 stored, best first): dive_ring (n: the next n dives start in the crossover
     ring), islands (n) with island_s: until that virtual second worker w improves dive w mod n and only its group's
     schedule; the groups then join the best one, and their schedules enter the ring.
+    sharpen (P15; False): each worker scales sub_gap by a factor of its own: halved when a sub-MIP ends at its
+    stopping gap without an improvement, doubled (up to 1) when one improves.
     big_mult (3: the big-project neighbourhood's time limit as a multiple of sub_limit).
     restart (P11; "all" or "half", default off): when the search stalls, these workers start again from the quick
     schedule (as cold_seed does) and improve that one; the best schedule so far is kept, and everybody works on the
@@ -62,20 +65,33 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     from capopt.heuristics.construct import quick_seed
     from capopt.parallel import _fix_others, _highs, _vec_solution, crossover_span, ramp_up, replay_moves
 
-    inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
-    ref = json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
-    ref = float(ref["evaluator_objective"])
+    stored = None
+    if start.startswith("run:"):  # P15: go on from where a stored timed run stood at that second, schedule and bound
+        path, at = start[4:].split("@")
+        stored = json.loads((CPO / "results" / f"{path}.json").read_text(encoding="utf-8"))
+        lines = (CPO / "results" / f"{path}.trace.jsonl").read_text(encoding="utf-8").splitlines()
+        events_ = [e for e in map(json.loads, lines) if e["t"] <= float(at)]
+        inst = I.load(stored["instance"])
+        ref = float(stored.get("reference_objective") or stored["objective"])
+    else:
+        inst = I.load(CPO / "instances" / f"CPO233_{sc}.json")
+        ref = json.loads((CPO / "solutions" / f"CPO233_{sc}_cpo_reference.json").read_text(encoding="utf-8"))
+        ref = float(ref["evaluator_objective"])
     L = inst.min_last_year()
     model = last_year_model(inst, L, "step", "cumulative")
     cache = CPO / "results" / "lns_sim" / "_bounds" / f"{sc}.json"
-    if cache.exists():
+    if stored is not None:
+        bound = max([e["bound"] for e in events_ if "bound" in e], default=stored["dual_bound"])
+    elif cache.exists():
         bound = json.loads(cache.read_text(encoding="utf-8"))["bound"]
     else:  # the bound the presets' ramp-up reaches (serial here: a few seconds, once per scenario)
         bound = ramp_up(last_year_model(inst, L, "step", "cumulative"), 24, np.inf, 4)[0][0].bound
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({"bound": bound, "L": L, "leaves": 24, "sb_candidates": 4}), encoding="utf-8")
     dives: list[np.ndarray] = []
-    if start == "seed":
+    if stored is not None:
+        inc = np.array([e for e in events_ if "obj" in e][-1]["starts"], dtype=np.int64)
+    elif start == "seed":
         inc = quick_seed(inst, L)
     elif start == "dives":
         rec = json.loads((CPO / "results" / "e79_dive" / f"{sc}.json").read_text(encoding="utf-8"))
@@ -104,7 +120,7 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
     own = [[d, objective(inst, d)] for d in dives[:islands]]  # each group's schedule and its value
     W = [{"rng": np.random.default_rng(1000 + w + 7919 * seed), "size": min(int(policy.get("size0", 25)), max_size),
           "weights": np.ones(n_kinds),
-          "pending": None, "tries": 0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
+          "pending": None, "tries": 0, "sharp": 1.0, "gain": np.zeros(n_kinds), "secs": np.zeros(n_kinds),
           "seen": np.zeros(n_kinds, dtype=bool)} for w in range(workers)]
     restart, restart_at = str(policy.get("restart", "")), policy.get("restart_at")
     check, share = float(policy.get("restart_check", 5.0)), float(policy.get("restart_share", 0.1))
@@ -177,6 +193,8 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
             else:
                 score = 10.0 if won else (1.0 if status == "Optimal" else 0.0)
                 me["weights"][kind] = max(0.2, 0.8 * me["weights"][kind] + 0.2 * score)
+            if policy.get("sharpen"):
+                me["sharp"] = min(1.0, 2 * me["sharp"]) if won else me["sharp"] * (0.5 if status == "Optimal" else 1.0)
             if kind != cross_kind:
                 me["size"] = min(max_size, me["size"] + 2) if status == "Optimal" else max(12, me["size"] - 3)
         if done_at is None and inc_val - bound <= target * abs(inc_val):
@@ -238,7 +256,7 @@ def simulate(sc: str, policy: dict, seed: int = 0, workers: int = 12, horizon: f
         free = free | np.array([int(cur[q]) not in opt_sets[q] for q in range(inst.n)])
         stop_gap = 1e-9
         if sub_gap > 0:
-            stop_gap = max(1e-9, sub_gap * ((cur_val - bound) / abs(cur_val) - target))
+            stop_gap = max(1e-9, sub_gap * me["sharp"] * ((cur_val - bound) / abs(cur_val) - target))
         splits = _fix_others(cur, free)
         if span is not None:
             for q in np.nonzero(span[1] > span[0])[0]:
@@ -283,7 +301,7 @@ def _one(job: tuple) -> str:
             rec = simulate(sc, policy, seed, **kw)
         except MemoryError:  # the shared machine ran out of commit memory: leave this race for a rerun
             return f"{f.stem}: out of memory, skipped"
-        f.write_text(json.dumps(dict(rec, label=f.stem), indent=1), encoding="utf-8")
+        f.write_text(json.dumps(dict(rec, label=f.stem), indent=1, default=float), encoding="utf-8")
     return f.stem
 
 
