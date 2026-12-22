@@ -121,14 +121,25 @@
    "updated": "2026-12-22"
   },
   {
-   "id": "P8", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "P7", "experiment": null,
-   "title": "Search from several dives at once, and start the tree sooner after them",
+   "id": "P9", "lane": "P", "status": "testing", "tier": 2, "option": "cutoff_after", "parent": "P7", "experiment": "E82",
+   "title": "Let the tree's first leaves search without the cutoff after a dive stage",
+   "hypothesis": "The presets give leaves launched after 10 s the incumbent as HiGHS' cutoff (a proof setting). A dive stage of 14-16 s puts every leaf past that mark, so no leaf ever searches freely.",
+   "change": "`cutoff_after=60` with `lp_dives=20` on the four hardest scenarios; if it helps, count the 10 s from the end of the ramp-up.",
+   "assumptions": "The escape from the stall comes from leaves: in the stored runs it is one step that changes 172-179 projects.",
+   "drop_rule": "cfadsds_P95 at 0.5% not certified within 62 s (20% over base) on both seeds.",
+   "result": "Queued (8 timed runs). Stored traces: after the tree starts, the dive arm gets no whole-schedule step on any of the four; the base run of cfadsds_P95 escapes with one at 45 s, diveall with one at 70 s.",
+   "counter_example": "That base leaf was also launched after 10 s, so a cutoff does not rule the escape out.",
+   "updated": "2026-12-22"
+  },
+  {
+   "id": "P8", "lane": "P", "status": "dropped", "tier": 1, "option": null, "parent": "P7", "experiment": "E82",
+   "title": "Search from several dives at once",
    "hypothesis": "After a dive every LNS worker improves the same schedule. When that one is a deep local optimum the search stalls; the other dives' schedules are thrown away although they differ.",
-   "change": "Keep the dives' schedules (also those worse than the best) as partners for the crossover neighbourhood and as other starting points for some LNS workers; start the ramp-up as soon as the tree's workers are free instead of after the last dive.",
+   "change": "Keep the dives' schedules (also those worse than the best) as partners for the crossover neighbourhood and as other starting points for some LNS workers.",
    "assumptions": "The dives' schedules differ in more than a few projects, and what separates them can be recombined.",
    "drop_rule": "On the stored stall case, no better schedule after equal CPU than LNS from the best dive alone (one core, 3 seeds); then the timed screen's 5% rule.",
-   "result": "Not started. From the first dive screen's logs (one seed): cfadsds_P95 at 0.5% goes from 0.48% to 0.41% off the reference in 75 s after its dives, while the arms without dives certify in 28-52 s. The dive stage holds the tree back until 5-16 s.",
-   "counter_example": null,
+   "result": "One-core simulation of the stall (cfadsds_P95, 12 virtual workers, 20 s, 2 seeds): from the best dive alone 0.36% and 0.39% off the reference; with 7 other dives as crossover partners 0.36% and 0.36%; with 4 groups on separate dives for 6 s 0.37% and 0.40%. No gain beyond seed scatter. From the first dive screen's logs (one seed): cfadsds_P95 at 0.5% goes from 0.48% to 0.41% off the reference in 75 s after its dives, while the arms without dives certify in 28-52 s. The dive stage holds the tree back until 5-16 s.",
+   "counter_example": "The dives' schedules differ in 164-211 of 233 projects and are 2.7% or more off, so they have little to offer one that is 0.5% off.",
    "updated": "2026-12-22"
   },
   {
