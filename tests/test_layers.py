@@ -110,6 +110,19 @@ def test_layered_solve_matches_brute_force(tmp_path, seed):
     assert r.proven and r.objective - bf <= 5e-3 * abs(r.objective) + 1e-6 and r.dual_bound <= bf + 1e-9 * abs(bf)
 
 
+@pytest.mark.parametrize("kinds", [("short",), ("short", "bands", "floor")])
+@pytest.mark.parametrize("beside", [False, True])
+def test_dives_and_restarts_stay_exact_with_layers(tmp_path, kinds, beside):
+    """The dives, the second search and the tree beside the dives, with the preset's cuts on the shortfall rows."""
+    raw = layered(3, kinds)
+    path = write_instance(tmp_path, raw)
+    bf, _ = S.brute_force(I.from_dict(raw))
+    r = solver.solve(str(path), workers=4, time_limit=60, n_leaves=6, quick_seconds=0.0, lns_workers=2, lns_seconds=3.0,
+                     slice_seconds=1.0, layer_cuts=3, tree_pulse=True, tree_basis=True, lp_dives=5, dive_tree=beside,
+                     lns_restart=0.05, lns_refill=True, lns_cross=4, lns_sub_gap=0.2, lns_merge=True)
+    assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
+
+
 def test_allocation_pricing_is_pv_equivalent():
     """A deficit of 1% of the normaliser, beyond the free zone, in the first span costs price_pct % of PV*."""
     raw = S.tiny(4, 8, 100, 0)

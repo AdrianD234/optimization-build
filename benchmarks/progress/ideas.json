@@ -121,6 +121,39 @@
    "updated": "2026-12-22"
   },
   {
+   "id": "P14", "lane": "P", "status": "testing", "tier": 2, "option": "lp_dives", "parent": "P7", "experiment": "E87",
+   "title": "Dives and restarts with the fairness layers",
+   "hypothesis": "The layers double the time to a certificate (E54), mostly the wait for a schedule that is good and fair; the dives and restarts attack that wait.",
+   "change": "The dive arm with early stopping, crossover, `lns_restart` and `lns_refill` against the preset: class only, region only and both on s2000_P50 and cfadsds_P50, both on cfadsds_P95 and s1750_P50; 1% and 0.5%, one seed, 120 s.",
+   "assumptions": "A dive's last LP prices the shortfall well enough to end in a fair schedule. It dives without the MIR cuts.",
+   "drop_rule": "Under 5% better than the preset on the shifted geometric mean, or a case more than 20% slower.",
+   "result": "Queued, after a one-core check of the dives' quality.",
+   "counter_example": "The LP hardly pays the lumpy shortfall (the Jensen gap), so a dive may walk into it only at the end; and the fast pulse tree (R1) is off whenever the MIR cuts are on.",
+   "updated": "2026-12-23"
+  },
+  {
+   "id": "R5", "lane": "P", "status": "open", "tier": 1, "option": null, "parent": "R1", "experiment": null,
+   "title": "The pulse tree for models with shortfall cuts",
+   "hypothesis": "With the layers the tree falls back to the slow step LPs, because the MIR cut rows are written for the step columns; its ramp-up takes 6-14 s in the stored E54 runs.",
+   "change": "Separate the cuts on the pulse twin (cheaper LPs) and write each one in both encodings.",
+   "assumptions": "The cut rows do not undo the pulse form's advantage: there are 4-36 of them.",
+   "drop_rule": "The tree's LP work does not fall by half on the layered instances, one core.",
+   "result": "Waits for P14.",
+   "counter_example": null,
+   "updated": "2026-12-23"
+  },
+  {
+   "id": "P13", "lane": "P", "status": "testing", "tier": 2, "option": "lns_refill", "parent": "P11", "experiment": "E86",
+   "title": "Keep other schedules coming for the search to move to",
+   "hypothesis": "On s1500_P50 and s1750_P95 LNS changes places once, stalls again within 15-25 s and then has nowhere to go: the leaves have their cutoff back and report no worse schedule.",
+   "change": "`lns_refill`: while LNS is stalled and no schedule is waiting, new leaves run without the cutoff until one reports a schedule.",
+   "assumptions": "Another leaf's schedule leads somewhere else; the bound does not suffer much from a few leaves without a cutoff.",
+   "drop_rule": "Neither scenario certified at 0.5% in 90 s on any seed and neither ends closer to the reference on both; or cfadsds_P95 more than 20% slower.",
+   "result": "In the solver, timed screen queued. Where it has to help: with one change of place s1500_P50 ends 0.36% and 0.27% off with the bound 0.21% below the reference, s1750_P95 0.51% and 0.50% off with the bound 0.30% below.",
+   "counter_example": "The bound moves only 0.08 points in 75 s on both, so the schedule has to do most of the work.",
+   "updated": "2026-12-23"
+  },
+  {
    "id": "P12", "lane": "P", "status": "testing", "tier": 2, "option": "dive_tree", "parent": "P7", "experiment": "E85",
    "title": "Hand over from the dives to the tree by progress, not after the last dive",
    "hypothesis": "The tree waits for all 20 dives. It could run while the last ones finish, or start once more dives stop paying.",
@@ -138,7 +171,7 @@
    "change": "`lns_restart=5`: 5 s that gain under a tenth of what the certificate still lacks count as a stall. LNS then moves to the best leaf schedule that was not good enough to be the incumbent, and back if it stalls there too or gets ahead. After dives the leaves of the first 10 s run without a cutoff, or they would report no such schedule.",
    "assumptions": "The leaves deliver a schedule within a few seconds of the ramp-up, as they do in the presets.",
    "drop_rule": "cfadsds_P95 at 0.5% not certified within 62 s (20% over base) on both seeds.",
-   "result": "Simulation of the first version (restart from the quick schedule, all or half of the workers): the second search ended 1.2-2.1% off on cfadsds_P95 and never overtook; dropped. Stored timed runs, cfadsds_P95, one seed: two arms that start from a leaf's schedule about 1.6% off certified without any whole-schedule step after it (48 s and 60 s, disturbed). Simulated from a stored leaf schedule 1.95% off (12 virtual workers, seeds 0 and 1): the certificate after 14 and 22 virtual seconds with early stopping and crossover, not within 45 s without them; from the dive neither gets there. The leaf version is in the solver, timed screen queued.",
+   "result": "Simulation of the first version (restart from the quick schedule, all or half of the workers): the second search ended 1.2-2.1% off on cfadsds_P95 and never overtook; dropped. Stored timed runs, cfadsds_P95, one seed: two arms that start from a leaf's schedule about 1.6% off certified without any whole-schedule step after it (48 s and 60 s, disturbed). Simulated from a stored leaf schedule 1.95% off (12 virtual workers, seeds 0 and 1): the certificate after 14 and 22 virtual seconds with early stopping and crossover, not within 45 s without them; from the dive neither gets there. Timed, 8 runs on the four hardest scenarios (3 load-tagged): cfadsds_P95 certified in 40.7 s (tagged) and 27.1 s, against over 90 s with dives alone and 52 s for the preset; one stall and one overtake in each. cfadsds_P95high 24-25 s, no stall. s1500_P50 and s1750_P95 still not certified in 90 s, like the preset. Passes its rule; the full screen decides on adoption.",
    "counter_example": "The base run needed a whole-schedule step from a leaf at 45 s to certify.",
    "updated": "2026-12-22"
   },

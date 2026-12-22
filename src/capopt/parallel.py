@@ -868,7 +868,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    lns_sub_gap: float = 0.0, lns_cross: int = 0, lazy_rampup: float = 0.0,
                    tree_pulse: bool = False, tree_basis: bool = False,
                    lp_dives: int = 0, lns_restart: float = 0.0,
-                   dive_tree: bool = False) -> ParallelResult:
+                   dive_tree: bool = False, lns_refill: bool = False) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -935,6 +935,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         ramp-up: the first by the master while the pool spawns, the others on the workers, ahead of the LNS tasks. The
         ramp-up waits for them (idle work meanwhile) and never starts if a dive is within rel_gap of the root bound.
         As with cold_seed, LNS then starts at once and the ramp-up prunes against the live incumbent. 0 = off.
+    lns_refill (P13, E86): with lns_restart, while LNS is stalled and no such schedule is waiting, new leaves run without
+        the cutoff so that they report one. Without it LNS changes places once or twice and then stays.
     dive_tree (P12, E85): with lp_dives, start the ramp-up right after the master's own dive instead of after the last
         one. The LNS workers make the other dives, each going on to LNS when none is left, and the tree keeps its own
         workers. The ramp-up prunes against the live incumbent, so a dive that certifies still ends it at once.
@@ -1243,6 +1245,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         root_extends = 0
         cutoff_from = time.time() if second is not None and dived else t0
         turn, since = 0, [(t_ramp, val_ramp)]  # P11: whose turn it is, and that schedule's value over time
+        hungry = False  # P13: LNS has stalled and no leaf's schedule is waiting
+        refills = 0
         while heap or any(not groups[rv[6]]["closed"] for rv in running.values()):
             if cancel is not None and cancel.is_set():
                 log.append(f"cancelled at {time.time() - t0:.1f}s")
@@ -1270,6 +1274,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 if slot >= 0:
                     steal[slot] = 0
                 cut = leaf_cutoff or (cutoff_after is not None and time.time() - cutoff_from >= cutoff_after)
+                cut = cut and not hungry
                 fut = pool.submit(_solve_leaf, splits, max(0.5, tl), k + 7919 * seed, t0, cut, slot, b)
                 running[fut] = (b, splits, sl, sl is not None and tl < remaining, slot, time.time(), k)
                 groups[k] = {"members": {fut}, "bound": b, "deadline": time.time() + max(0.5, tl), "closed": False,
@@ -1348,8 +1353,11 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 v = second[0].value if turn % 2 else best_val.value
                 since.append((now, v))
                 then = next((q for t, q in reversed(since) if now - t >= lns_restart), None)
-                if (then is not None and v < np.inf and (turn % 2 or second[0].value < np.inf)
-                        and then - v < 0.1 * (v - rel_gap * abs(v) - bound_now)):
+                stalled = (then is not None and v < np.inf
+                           and then - v < 0.1 * (v - rel_gap * abs(v) - bound_now))
+                refills += lns_refill and stalled and not hungry and not turn % 2 and second[0].value == np.inf
+                hungry = lns_refill and stalled and not turn % 2 and second[0].value == np.inf
+                if stalled and not hungry:
                     with lock:
                         if _turn(second, ring, turn):
                             log.append(f"lns restart: stalled at {v:.6e} after {now - t0:.1f}s, moved to "
@@ -1425,6 +1433,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             log.append(f"lns: {r['tries']} sub-MIPs, {r['wins']} improvements")
             lns_kinds.append(r.get("kinds", []))
             late_wins += (r["wins"], *r.get("late", (0, 0, 0)))
+        if refills:
+            log.append(f"lns restart: stalled {refills} times with no other schedule to move to")
         if beside and dived:
             log.append(f"lp dives beside the tree: {len(dived)} of {lp_dives} ended, "
                        f"{sum(d['objective'] < np.inf for d in dived)} with a schedule, {sum(d['lps'] for d in dived)} "

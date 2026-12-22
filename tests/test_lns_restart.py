@@ -43,7 +43,8 @@ def test_solve_with_restarts_matches_brute_force(tmp_path, seed, dives):
     path = write_instance(tmp_path, raw)
     bf, _ = S.brute_force(I.from_dict(raw))
     r = solver.solve(str(path), workers=3, time_limit=60, n_leaves=6, quick_seconds=0.0, lns_workers=2,
-                     lns_seconds=3.0, slice_seconds=1.0, lns_cross=4, lns_merge=True, lp_dives=dives, lns_restart=0.05)
+                     lns_seconds=3.0, slice_seconds=1.0, lns_cross=4, lns_merge=True, lp_dives=dives, lns_restart=0.05,
+                     lns_refill=bool(dives))
     assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
 
 
@@ -52,7 +53,7 @@ def test_the_schedule_and_the_bound_stay_honest_while_lns_changes_places(instanc
     inst = instances["P100_growth_penalised"]
     r = P.solve_parallel(inst.name, inst.min_last_year(), 4, time_limit=15.0, n_leaves=8, slice_seconds=2.0,
                          lns_workers=2, lns_seconds=15.0, lns_alns=True, lns_cross=4, lns_sub_gap=0.2, lp_dives=4,
-                         sb_candidates=2, lns_restart=0.5)
+                         sb_candidates=2, lns_restart=0.5, lns_refill=True)
     ev = evaluate(inst, r.starts)
     assert ev["feasible"] and ev["objective"] == pytest.approx(r.objective, rel=1e-9)
     assert r.dual_bound <= r.objective + 1e-9 * abs(r.objective)

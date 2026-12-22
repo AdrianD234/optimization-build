@@ -1820,7 +1820,16 @@ At 0.5% the dives (E79) shorten most cold solves, but cfadsds_P95 gets worse: th
 * While a dive is ahead, the solver throws those leaf schedules away, and leaves launched more than 10 s into the solve do not even report them (the preset's cutoff). P9 lifted the cutoff but still threw them away.
 * **P11, second version, in the solver as `lns_restart=seconds` (off by default)**: the best leaf schedule that is worse than the incumbent is kept in a second slot. When LNS gained under a tenth of what the certificate still lacks in the last few seconds, all LNS workers move to that schedule. They return to the incumbent when the second search stalls too, or when it gets ahead and becomes the incumbent. The incumbent is never given up and the bound is untouched. With dives, the 10 s after which leaves get the cutoff count from the end of the ramp-up.
 * **Simulated from a stored leaf schedule** (cfadsds_P95, 1.95% off, two seeds): with early stopping (E70) and crossover (E71) the search has a schedule good enough for the certificate after 14 and 22 virtual seconds; with neither it is still 0.63-0.65% off after 45. From the dive no policy gets there in 45. This needs a single leaf schedule and no further help from the tree.
-* **Next**: 8 timed runs on the four hardest scenarios. Drop rule: cfadsds_P95 not certified within 62 s on both seeds.
+* **Timed (8 runs at 0.5%, dives with early stopping, crossover and `lns_restart=5`; * = load-tagged): it passes.** One run per seed; the dive-only and preset columns are from the E71 and E81 screens.
+
+| Scenario | Preset, seed 0 | Dives alone, seed 0 | With restarts, seeds 0 and 1 | What happened |
+|---|---|---|---|---|
+| cfadsds_P95 | 51.7 s | >90 s* | **40.7 s***, **27.1 s** | stalled at 31 and 21 s; the search from the leaf's schedule was ahead 4 and 2 s later |
+| cfadsds_P95high | 46.0 s | 24.5 s | 25.1 s*, 24.5 s* | no stall |
+| s1500_P50 | >90 s | >90 s* | >90 s, >90 s | overtook at 24 and 30 s, then short of both the schedule and the bound |
+| s1750_P95 | >90 s | 78.2 s | >90 s, >90 s | the leaf's schedule stalled too, and LNS went back |
+
+* The leaf schedules it moved to were 1.0-15% worse than the incumbent, and on the first and third scenario they overtook within 2-10 s.
 
 ### E85: the tree beside the dives (P12)
 

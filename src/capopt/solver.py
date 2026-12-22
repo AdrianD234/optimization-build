@@ -185,7 +185,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           lns_merge: bool = False, lns_sub_gap: float = 0.0, lns_cross: int = 0,
           lazy_rampup: float = 0.0, tree_pulse: bool = False, tree_basis: bool = False,
           mega_first: int = 0, layer_cuts: int = 0, lp_dives: int = 0,
-          lns_restart: float = 0.0, dive_tree: bool = False) -> Result:
+          lns_restart: float = 0.0, dive_tree: bool = False,
+          lns_refill: bool = False) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
     lns_big: the big-project LNS neighbourhood (E13), on by default (it only acts when lns_workers > 0).
@@ -216,6 +217,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     solved on the pulse twin of the step model: the same bounds for a fraction of the LP work (parallel.pulse_twin).
     lp_dives (P7, E79): on a cold start, build the first schedules from this many LP dives on the pulse twin; the tree
     starts only if none of them is within rel_gap of the root LP bound (see solve_parallel). 0 = off.
+    lns_refill (P13, E86): with lns_restart, a stall with no other schedule at hand makes new leaves look for one.
     dive_tree (P12, E85): with lp_dives, the tree starts beside the dives, not after them (see solve_parallel).
     lns_restart (P11, E84): when LNS gains almost nothing for this many seconds, move it to another schedule that the
     tree's leaves found, and back if that one stalls too (see solve_parallel). 0 = off.
@@ -374,7 +376,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            lns_max_size=lns_max_size, root_extend=root_extend, cold_seed=cold_seed,
                            lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
                            lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse, tree_basis=tree_basis,
-                           lp_dives=lp_dives, lns_restart=lns_restart, dive_tree=dive_tree)
+                           lp_dives=lp_dives, lns_restart=lns_restart, dive_tree=dive_tree, lns_refill=lns_refill)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven
