@@ -143,14 +143,25 @@
    "updated": "2026-12-23"
   },
   {
-   "id": "P13", "lane": "P", "status": "testing", "tier": 2, "option": "lns_refill", "parent": "P11", "experiment": "E86",
+   "id": "R6", "lane": "P", "status": "testing", "tier": 1, "option": "year_trees", "parent": "R2", "experiment": "E89",
+   "title": "Settle the leftover last years side by side",
+   "hypothesis": "After the main last year, every other one that its LP bound cannot prune gets a proof of its own, one after the other, each with a new worker pool and ramp-up (3-5 s). On s1500_P50 there are up to 19: at 1% with dives the main year is done at 20.8 s and the other 17 take 67 s more. cfadsds_P95high has one, 5 s of its 25.",
+   "change": "`year_trees=seconds`: one pool, one core per leftover year, a best-first LP tree on the pulse model with each LP started from its parent's basis. Only the years still open after that many seconds get their own proof.",
+   "assumptions": "Against a good incumbent these trees are small enough for one core.",
+   "drop_rule": "One core: fewer than half of the leftover years settled within 20 s on s1500_P50 at 1%. Timed: s1500_P50 at 1% less than 20% faster than the same arm without it.",
+   "result": "In the solver, one-core check next.",
+   "counter_example": "It does not help while the main last year is still open, which is where most 0.5% runs of s1500_P50 stand at 90 s.",
+   "updated": "2026-12-23"
+  },
+  {
+   "id": "P13", "lane": "P", "status": "dropped", "tier": 2, "option": "lns_refill", "parent": "P11", "experiment": "E86",
    "title": "Keep other schedules coming for the search to move to",
    "hypothesis": "On s1500_P50 and s1750_P95 LNS changes places once, stalls again within 15-25 s and then has nowhere to go: the leaves have their cutoff back and report no worse schedule.",
    "change": "`lns_refill`: while LNS is stalled and no schedule is waiting, new leaves run without the cutoff until one reports a schedule.",
    "assumptions": "Another leaf's schedule leads somewhere else; the bound does not suffer much from a few leaves without a cutoff.",
    "drop_rule": "Neither scenario certified at 0.5% in 90 s on any seed and neither ends closer to the reference on both; or cfadsds_P95 more than 20% slower.",
-   "result": "In the solver, timed screen queued. Where it has to help: with one change of place s1500_P50 ends 0.36% and 0.27% off with the bound 0.21% below the reference, s1750_P95 0.51% and 0.50% off with the bound 0.30% below.",
-   "counter_example": "The bound moves only 0.08 points in 75 s on both, so the schedule has to do most of the work.",
+   "result": "6 timed runs at 0.5% (4 load-tagged). s1750_P95 certified in 34.8 s on one seed, so by the letter the drop rule is not met, but that run never stalled and the option did nothing in it. In the 3 runs where it acted, LNS moved to schedules far worse than the incumbent and ended no closer: s1500_P50 0.41% and 0.30% off (0.36% and 0.27% without), s1750_P95 0.49% (0.50% without).",
+   "counter_example": "On s1500_P50 the schedule is only half of it: the bound ends 0.43-0.55% below the reference (not 0.21%, as this entry said before), held by the other last years (R6).",
    "updated": "2026-12-23"
   },
   {

@@ -1851,6 +1851,25 @@ The ramp-up waits for the last of the 20 dives. In the stored timed runs the bes
 
 * **Why**: the tree has its 24 leaves after 3-6 s, before a good dive is in. It then prunes nothing (0-2 nodes, against 58-66 when it waits), and the workers solve leaves that a finished dive would have made unnecessary. Waiting for the dives is not idle time: it is what makes the tree small.
 
+### E86: more schedules for the stalled search (P13)
+
+With `lns_refill` (off by default), while LNS is stalled and no other schedule waits, new leaves run without the cutoff until one reports a schedule. Six runs at 0.5% (dives, early stopping, crossover, restarts; * = load-tagged):
+
+| Scenario | Without, seeds 0 and 1 (E84) | With, seeds 0 and 1 | Did the option act? |
+|---|---|---|---|
+| s1500_P50 | >90 s, >90 s (0.36%, 0.27% off) | >90 s, >90 s* (0.41%, 0.30% off) | yes, yes |
+| s1750_P95 | >90 s, >90 s (0.51%, 0.50% off) | 34.8 s*, >90 s* (0.49% off) | no, yes |
+| cfadsds_P95 | 40.7 s*, 27.1 s | 31.4 s*, 50.6 s* | no, no |
+
+* **Verdict: dropped.** One certificate on s1750_P95 means the drop rule is not met to the letter, but that run never stalled, so the option had no part in it: it is the spread between runs. Where it acted, the leaves' next schedules were far worse than the incumbent and the search from them ended no closer.
+* **What it showed instead**: on s1500_P50 the bound ends 0.43-0.55% below the reference, so at 0.5% even the reference schedule would hardly be certified. In most runs that bound is the root LP bound of the *second* last year, waiting its turn while the first one is solved (E89).
+
+### E89: the leftover last years, side by side (R6)
+
+A solve handles one last year at a time. The main one gets the dives, the tree and LNS; the others are pruned by their root LP bound, and each one that is not gets a proof of its own afterwards, with a new worker pool and ramp-up. In the stored screen runs of the other scenarios none or one is left. On s1500_P50 it is 17-19: at 1% with dives the main year is solved at 20.8 s and the certificate comes at 87.6 s.
+
+`year_trees=seconds` (off by default) gives all of them an LP tree at once, one core each, on the pulse model with each LP started from its parent's basis.
+
 ### E87-E88: the new cold start with the fairness layers (P14, R5)
 
 The screens above use the scenarios without layers. With activity-class and regional fairness on, a cold certificate takes about twice as long (E54), and two of the new parts did not reach those models: the tree fell back to the step LPs whenever the shortfall cuts (E55) were on, because the cut rows were written for the step columns, and the dives ran without those cuts.

@@ -21,7 +21,7 @@ import numpy as np
 from . import instance as I
 from .evaluate import evaluate
 from .formulation import last_year_model
-from .parallel import Node, _branch, _lp_node, solve_parallel
+from .parallel import Node, _branch, _lp_node, ramp_up, solve_parallel
 from .solve import new_highs
 
 
@@ -67,6 +67,40 @@ class _LPTree:
         for child in _branch(self.model, node):
             if child is not None and child.bound < cutoff:
                 heapq.heappush(self.heap, child)
+
+
+def year_tree(name: str, L: int, balance: str, cutoff: float, k: int, seconds: float) -> tuple[float, bool, int]:
+    """R6 (E89): settle one last year on one core with a best-first LP tree on the pulse model, each LP starting from
+    its parent's basis. Returns (a lower bound on MIP(L), whether no node below `cutoff` is left, open nodes). The
+    model carries no layer cuts; its LPs are relaxations either way."""
+    model = last_year_model(I.load(name), L, "pulse", balance)
+    model.aux["keep_basis"] = True
+    bounds: list[float] = []
+    nodes, _ = ramp_up(model, 1_000_000, cutoff, k, pruned_bounds=bounds, deadline=time.time() + seconds)
+    return min([n.bound for n in nodes] + bounds, default=np.inf), not nodes, len(nodes)
+
+
+def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: str, k: int, seconds: float,
+                      workers: int | None = None, log: list[str] | None = None) -> None:
+    """R6 (E89): one LP tree per last year whose bound in `lp` is below `cutoff`, side by side on one worker pool, and
+    the bounds they reach written back to `lp`. A year that is still open keeps its better bound and needs a proof of
+    its own. The alternative is one solve_parallel call per year, each with a new pool and ramp-up."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    t0 = time.time()
+    todo = sorted((L for L in lp if lp[L] < cutoff), key=lambda L: lp[L])
+    if not todo or seconds <= 0:
+        return
+    n = min(len(todo), workers or os.cpu_count() or 1)
+    with ProcessPoolExecutor(n, mp_context=mp.get_context("spawn")) as ex:
+        futs = {L: ex.submit(year_tree, name, L, balance, cutoff, k, seconds) for L in todo}
+        out = {L: f.result() for L, f in futs.items()}
+    for L, (bound, _, _) in out.items():
+        lp[L] = max(lp[L], bound)
+    if log is not None:
+        left = [f"L={L} ({nodes} nodes)" for L, (_, closed, nodes) in out.items() if not closed]
+        log.append(f"last-year trees: {len(todo) - len(left)} of {len(todo)} settled in {time.time() - t0:.1f}s"
+                   + (f"; still open: {', '.join(left)}" if left else ""))
 
 
 def _warm_starts(inst: I.Instance, starts: dict) -> np.ndarray:
@@ -186,7 +220,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           lazy_rampup: float = 0.0, tree_pulse: bool = False, tree_basis: bool = False,
           mega_first: int = 0, layer_cuts: int = 0, lp_dives: int = 0,
           lns_restart: float = 0.0, dive_tree: bool = False,
-          lns_refill: bool = False) -> Result:
+          lns_refill: bool = False, year_trees: float = 0.0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
     lns_big: the big-project LNS neighbourhood (E13), on by default (it only acts when lns_workers > 0).
@@ -217,6 +251,9 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     solved on the pulse twin of the step model: the same bounds for a fraction of the LP work (parallel.pulse_twin).
     lp_dives (P7, E79): on a cold start, build the first schedules from this many LP dives on the pulse twin; the tree
     starts only if none of them is within rel_gap of the root LP bound (see solve_parallel). 0 = off.
+    year_trees (R6, E89): once the main last year is solved, give every other last year that its LP bound cannot prune
+    an LP tree on one core for up to this many seconds, all of them side by side; only the years still open after
+    that get a proof of their own (see settle_last_years). 0 = off.
     lns_refill (P13, E86): with lns_restart, a stall with no other schedule at hand makes new leaves look for one.
     dive_tree (P12, E85): with lp_dives, the tree starts beside the dives, not after them (see solve_parallel).
     lns_restart (P11, E84): when LNS gains almost nothing for this many seconds, move it to another schedule that the
@@ -412,6 +449,11 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
         if r.objective < best_obj:
             best_obj, best_starts = r.objective, r.starts
         dual = min(dual, r.dual_bound)
+    if year_trees > 0 and best_obj < np.inf:
+        open_years = {L: lp[L] for L in others if L not in background}
+        settle_last_years(name, open_years, _cut(best_obj, rel_gap), balance, sb_candidates,
+                          min(year_trees, time_limit - (time.time() - t0)), workers, log)
+        lp.update(open_years)
     survivors = [L for L in others if L not in background and lp[L] < _cut(best_obj, rel_gap)]
     for L in others:
         if L not in background:
