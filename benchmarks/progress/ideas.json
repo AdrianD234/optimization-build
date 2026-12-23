@@ -165,13 +165,13 @@
    "updated": "2026-12-23"
   },
   {
-   "id": "P17", "lane": "P", "status": "testing", "tier": 2, "option": "lns_stay", "parent": "P11", "experiment": "E92",
+   "id": "P17", "lane": "P", "status": "dropped", "tier": 2, "option": "lns_stay", "parent": "P11", "experiment": "E92",
    "title": "Do not go back to the schedule LNS was stuck on",
    "hypothesis": "`lns_restart` returns to the incumbent as soon as the second search slows down. On cfadsds_P95 with both layers that is after 18 s, 1.8% from the bound, and then 90 s go into a schedule that had stalled before. The preset needs 35 s from a leaf's schedule to its certificate there.",
    "change": "`lns_stay`: go back only if the incumbent has gained at least 0.01% since LNS stalled on it.",
    "assumptions": "The second search has further to go than the first; the crossover and the tree keep feeding it.",
    "drop_rule": "Timed: no certificate at 1% on cfadsds_P95 with both layers within 93 s (20% over the preset), or a case more than 20% slower than with `lns_restart` alone.",
-   "result": "In the solver, timed screen next.",
+   "result": "cfadsds_P95 with both layers at 1%: not certified in 120 s on either seed (1.62% and 1.53% left; the preset 77 and 52 s). s1750_P95 ends 0.54% and 0.56% off (0.51% and 0.50% without).",
    "counter_example": null,
    "updated": "2026-12-23"
   },
@@ -182,7 +182,7 @@
    "change": "`year_trees=seconds`: a best-first LP tree per leftover year on the pulse model, each LP started from its parent's basis. Every year has a home worker; a worker without work takes over part of another year's open nodes. Only the years still open after that many seconds get their own proof.",
    "assumptions": "Against a good incumbent these trees are small.",
    "drop_rule": "One core: fewer than half of the leftover years settled within 20 s on s1500_P50 at 1%. Timed: s1500_P50 at 1% less than 20% faster than the same arm without it.",
-   "result": "One core, at most 20 s per year: s1500_P50 settles 10 of 10 years at 1% (slowest 8 s) and 18 of 19 at 0.5%, s1500_P50high 11 of 11 (3 s) and 17 of 19; the single leftover year of s2000_P50, s2000_P50high, cfadsds_P95 and cfadsds_P95high at 0.5% takes 0.5-5 s. First version timed: s1500_P50 at 1% in 37.6 and 60.9 s (load-tagged) where the same arm without it needs more than 90, but slower on cfadsds_P95high with its one leftover year. With idle workers helping: 6.1 s for the 10-11 years at 1%, 2.4 s for the single year. Timed screen running again.",
+   "result": "One core, at most 20 s per year: s1500_P50 settles 10 of 10 years at 1% (slowest 8 s) and 18 of 19 at 0.5%, s1500_P50high 11 of 11 (3 s) and 17 of 19; the single leftover year of s2000_P50, s2000_P50high, cfadsds_P95 and cfadsds_P95high at 0.5% takes 0.5-5 s. First version timed: s1500_P50 at 1% in 37.6 and 60.9 s (load-tagged) where the same arm without it needs more than 90, but slower on cfadsds_P95high with its one leftover year. With idle workers helping: 6.1 s for the 10-11 years at 1%, 2.4 s for the single year. Timed again, two seeds: 1% in 33.8 and 41.6 s (s1500_P50) and 23.1 and 30.4 s (s1500_P50high), against over 90 and 67.5-78.3 s without it; no change on cfadsds_P95high. Passes; waits for the three-seed confirmation.",
    "counter_example": "It does not help while the main last year is still open, which is where most 0.5% runs of s1500_P50 stand at 90 s.",
    "updated": "2026-12-23"
   },

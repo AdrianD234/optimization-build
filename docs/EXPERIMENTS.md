@@ -1894,7 +1894,24 @@ A solve handles one last year at a time. The main one gets the dives, the tree a
 | cfadsds_P95high | 0.5% | 1 | 2.2 | 2.4 |
 
 * With one queue for all, 20 workers build up to 19 models each and hardly solve anything. The solver now uses the second scheme.
-* **Next**: the 18 timed runs again.
+* **Second version, timed** (seeds 0 and 1, seconds; from here on comparisons run with up to 4 other cores busy, so most are tagged *):
+
+| Scenario | Gap | Preset | Dives with restarts | and `year_trees` |
+|---|---|---|---|---|
+| s1500_P50 | 1% | >90 | >90*, >90* | **33.8***, **41.6*** |
+| s1500_P50high | 1% | >90* | 67.5*, 78.3* | **23.1***, **30.4*** |
+| s1500_P50 | 0.5% | >90 | >90, >90 | >90*, >90* |
+| s1500_P50high | 0.5% | >90* | >90*, >90* | **36.7***, >90* |
+| cfadsds_P95high | 0.5% | 46.0 | 25.1*, 24.5* | 25.6*, 25.5* |
+
+* **Verdict: passes its rule** (at least 20% faster on s1500_P50 at 1%), and costs nothing where one year is left. Goes into the finalist. The leftover years still take 7-27 s of these solves.
+
+### E92: not going back to the stuck schedule (P17)
+
+`lns_stay` keeps LNS on the second schedule when it stalls there too, unless the first one has improved since.
+
+* A first round of runs was void: since `lns_refill` was added, a stalled LNS without it was sent to the second slot even when that was empty. Fixed, with a test; E84-E87 are not affected.
+* **Timed: dropped.** cfadsds_P95 with both layers at 1% still fails, on both seeds (1.62% and 1.53% left at 120 s, where the preset needs 77 and 52 s). On s1750_P95 at 0.5% LNS stayed up to 11 times and ended 0.54% and 0.56% off (0.51% and 0.50% without).
 
 ### E87-E88: the new cold start with the fairness layers (P14, R5)
 
@@ -1933,8 +1950,8 @@ The screens above use the scenarios without layers. With activity-class and regi
 | s2000_P50 | both | 45.7* | 18.6* | 66.9 | 20.1 |
 | cfadsds_P50 | class | 28.2 | 4.2 | 32.7 | 8.6 |
 | cfadsds_P50 | region | 33.5 | 14.4 | 35.8 | 14.7 |
-| cfadsds_P50 | both | 32.4 | 11.2 | to come | 15.5 |
-| cfadsds_P95 | both | **77.2** | **>120 (1.35% left)** | to come | >120 (1.67%) |
-| s1750_P50 | both | >120* (1.21%) | to come | >120* (1.28%) | >120* (0.57%) |
+| cfadsds_P50 | both | 32.4 | 11.2 | 82.0* | 15.5 |
+| cfadsds_P95 | both | **77.2** | **>120 (1.35% left)** | >120* (1.73%) | >120 (1.67%) |
+| s1750_P50 | both | >120* (1.21%) | 49.0* | >120* (1.28%) | >120* (0.57%) |
 
-* **Two to seven times faster on the twelve comparable runs of the first six cases, but cfadsds_P95 with both layers fails the rule.** The best dive is 1.5% above the root bound, LNS stops at 1.67% within seconds, and every other schedule it was sent to was given up again. P15 (tighten the stopping gap), P16 (exchange two big projects) and P17 (do not go back to the stuck schedule) look for a way out.
+* **Two to seven times faster on the twelve comparable runs of the first six cases, but cfadsds_P95 with both layers fails the rule.** (The preset's second seed certified there at 1% in 52.0 s*, so that is no accident.) The best dive is 1.5% above the root bound, LNS stops at 1.67% within seconds, and every other schedule it was sent to was given up again. P15 (tighten the stopping gap), P16 (exchange two big projects) and P17 (do not go back to the stuck schedule) look for a way out.
