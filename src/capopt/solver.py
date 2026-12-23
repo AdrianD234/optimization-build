@@ -77,16 +77,23 @@ def _years_init(name: str, balance: str) -> None:
     _YEARS.update(inst=I.load(name), balance=balance, models={})
 
 
-def _year_grow(L: int, nodes: list | None, cutoff: float, k: int, seconds: float) -> tuple[float, float, list, int]:
+def _year_grow(L: int, nodes: list | None, cutoff: float, k: int, seconds: float, cuts: int = 0,
+               rows: list | None = None) -> tuple[float, float, list, int, list]:
     """One task of settle_last_years: grow the best-first LP tree of last year L below `nodes` (None = from its root) on
-    this worker for `seconds`. Returns (lowest bound among the nodes pruned at the cutoff, bound of an LP-integral node
-    below it or inf, the nodes still open, nodes expanded)."""
+    this worker for `seconds`. The task that starts from the root first separates `cuts` rounds of shortfall cuts; every
+    other one gets their `rows` for a model it has to build. Returns (lowest bound among the nodes pruned at the cutoff,
+    bound of an LP-integral node below it or inf, the nodes still open, nodes expanded, the year's cut rows)."""
     import heapq
     end = time.time() + seconds
     model = _YEARS["models"].get(L)
     if model is None:
         model = _YEARS["models"][L] = last_year_model(_YEARS["inst"], L, "pulse", _YEARS["balance"])
         model.aux["keep_basis"] = True
+        for row in rows or []:
+            model.builder.row(*row)
+        if nodes is None and cuts > 0:
+            from .layers import mir_loop
+            rows = mir_loop(model, cuts)[1]
     if nodes is None:
         root = _lp_node(model, [])
         nodes = [] if root is None else [root]
@@ -103,11 +110,12 @@ def _year_grow(L: int, nodes: list | None, cutoff: float, k: int, seconds: float
                 heapq.heappush(heap, child)
             elif child is not None:
                 floor = min(floor, child.bound)
-    return floor, stuck, heap, grown
+    return floor, stuck, heap, grown, rows or []
 
 
 def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: str, k: int, seconds: float,
-                      workers: int | None = None, log: list[str] | None = None, turn: float = 1.0) -> None:
+                      workers: int | None = None, log: list[str] | None = None, turn: float = 1.0,
+                      cuts: int = 0) -> None:
     """R6 (E89): one best-first LP tree per last year whose bound in `lp` is below `cutoff`, on the pulse model with each
     LP starting from its parent's basis; the bounds they reach are written back to `lp`. Every year has a home worker
     that keeps its model and LP solver. The trees grow in turns of `turn` seconds, and after each turn a tree shares its
@@ -115,7 +123,8 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
     (One pool in which any worker takes any year's next LP spent its time building models: 20 workers x 19 years.)
     A year with an LP-integral node below the cutoff cannot be settled by LPs; it, and whatever is open after
     `seconds`, keeps its better bound and needs a proof of its own. The alternative is one solve_parallel call per year,
-    each with a new pool and ramp-up. The models carry no layer cuts; the LPs are relaxations either way."""
+    each with a new pool and ramp-up.
+    cuts: rounds of MIR cuts on the shortfall rows (E55) at the root of each tree, for instances with layers."""
     import multiprocessing as mp
     from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
     t0 = time.time()
@@ -131,6 +140,7 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
     free, knows = list(range(n)), [set() for _ in range(n)]  # knows: the years a worker holds a model of
     tasks: dict = {}
     grown, helped = 0, 0
+    rows: dict[int, list] = {}  # each year's cut rows, for the workers that join its tree later
     try:
         for ex in pools:
             ex.submit(os.getpid)  # start them all now
@@ -144,12 +154,13 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
                 free.remove(w)
                 knows[w].add(L)
                 left = seconds - (time.time() - t0)
-                tasks[pools[w].submit(_year_grow, L, nodes, cutoff, k, max(0.0, min(turn, left)))] = (w, L, nodes)
+                tasks[pools[w].submit(_year_grow, L, nodes, cutoff, k, max(0.0, min(turn, left)), cuts,
+                                      rows.get(L))] = (w, L, nodes)
             done, _ = wait(list(tasks), timeout=0.5, return_when=FIRST_COMPLETED)
             for f in done:
                 w, L, _ = tasks.pop(f)
                 free.append(w)
-                low, hit, nodes, m = f.result()
+                low, hit, nodes, m, rows[L] = f.result()
                 grown += m
                 floor[L] = min(floor[L], low)
                 if hit < np.inf:
@@ -292,7 +303,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           mega_first: int = 0, layer_cuts: int = 0, lp_dives: int = 0,
           lns_restart: float = 0.0, dive_tree: bool = False,
           lns_refill: bool = False, year_trees: float = 0.0,
-          lns_stay: bool = False, lns_split: int = 0) -> Result:
+          lns_stay: bool = False, lns_split: int = 0,
+          core_workers: int = 0, core_seconds: float = 10.0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
     lns_big: the big-project LNS neighbourhood (E13), on by default (it only acts when lns_workers > 0).
@@ -329,6 +341,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     lns_stay (P17, E92): with lns_restart, do not go back to a schedule that has not improved since LNS stalled on it.
     lns_split (P18, E95): this many LNS workers improve the leaves' best schedule from the start, apart from the others,
     until they take the lead (see solve_parallel). 0 = off.
+    core_workers (P19, E97): this many LNS workers first search over the start years of the 16 largest projects for
+    core_seconds, with the LP placing all the others anew for every move (see solve_parallel). 0 = off.
     lns_refill (P13, E86): with lns_restart, a stall with no other schedule at hand makes new leaves look for one.
     dive_tree (P12, E85): with lp_dives, the tree starts beside the dives, not after them (see solve_parallel).
     lns_restart (P11, E84): when LNS gains almost nothing for this many seconds, move it to another schedule that the
@@ -489,7 +503,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
                            lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse, tree_basis=tree_basis,
                            lp_dives=lp_dives, lns_restart=lns_restart, dive_tree=dive_tree, lns_refill=lns_refill,
-                           lns_stay=lns_stay, lns_split=lns_split)
+                           lns_stay=lns_stay, lns_split=lns_split,
+                           core_workers=core_workers, core_seconds=core_seconds)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven
@@ -528,7 +543,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     if year_trees > 0 and best_obj < np.inf:
         open_years = {L: lp[L] for L in others if L not in background}
         settle_last_years(name, open_years, _cut(best_obj, rel_gap), balance, sb_candidates,
-                          min(year_trees, time_limit - (time.time() - t0)), workers, log)
+                          min(year_trees, time_limit - (time.time() - t0)), workers, log,
+                          cuts=layer_cuts if inst.layers is not None else 0)
         lp.update(open_years)
     survivors = [L for L in others if L not in background and lp[L] < _cut(best_obj, rel_gap)]
     for L in others:

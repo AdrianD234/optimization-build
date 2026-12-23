@@ -25,11 +25,13 @@ def dive_plan(n: int) -> list[tuple[int, int | None]]:
 
 
 def lp_dive(model: Model, h: highspy.Highs, width: int = 1, deviate: int | None = None,
-            stop: Callable[[float], bool] = lambda bound: False) -> tuple[np.ndarray | None, int]:
+            stop: Callable[[float], bool] = lambda bound: False,
+            fixed: dict[int, int] | None = None) -> tuple[np.ndarray | None, int]:
     """One dive on a pulse model. h: a HiGHS object holding its LP relaxation at the model's own bounds, which it has
     again on return. width: start years tried per project (heaviest LP weight first; the best bound is kept).
     deviate: take the second choice at this depth. stop(bound): give up, called with the current LP bound in the
     instance's units before every LP; the bound only rises along a dive, so one already past the incumbent is hopeless.
+    fixed: {project: start year} to begin with, e.g. a pattern of the largest projects (capopt.core).
     Returns (starts, LPs solved); starts is None if the dive gave up or got stuck. The caller scores the schedule."""
     if model.encoding != "pulse":
         raise ValueError("lp_dive needs the pulse encoding")
@@ -55,6 +57,9 @@ def lp_dive(model: Model, h: highspy.Highs, width: int = 1, deviate: int | None 
                 h.getBasis())
 
     try:
+        for p, s in (fixed or {}).items():
+            ub[cols[p][np.asarray(model.options[p]) != s]] = 0.0
+            set_ub(cols[p], ub[cols[p]])
         cur = solve(None)
         depth = 0
         while cur is not None:

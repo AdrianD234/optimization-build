@@ -411,7 +411,7 @@ def _lower_priority() -> None:
 
 def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_path=None, rel_gap=1e-9, live=None,
           steal=None, proof_options=None, low_priority=False, primal_options=None, priority=None, gbound=None,
-          ring=None, second=None, dive_next=None):
+          ring=None, second=None, dive_next=None, core=None):
     if low_priority:
         _lower_priority()
     model = last_year_model(I.load(name), L, encoding, balance)
@@ -420,7 +420,7 @@ def _init(best_val, best_starts, lock, stop, name, L, encoding, balance, cuts_pa
     _W.update(best_val=best_val, best_starts=best_starts, lock=lock, stop=stop, model=model, cuts_path=cuts_path,
               cuts_loaded=False, twin_rows=[], rel_gap=rel_gap, live=live, steal=steal, proof_options=proof_options or {},
               primal_options=primal_options or {}, gbound=gbound, ring=ring, second=second,
-              dive_next=dive_next, balance=balance)
+              dive_next=dive_next, balance=balance, core=core)
 
 
 def _load_cuts() -> None:
@@ -505,6 +505,56 @@ def _dive_task(width: int, deviate: int | None, t0: float, deadline: float) -> d
         _offer(st, v)
         found.append((time.time() - t0, v))
     return {"found": found, "objective": v, "lps": lps, "seconds": time.time() - start}
+
+
+def _core_task(k: int, seed: int, t0: float, seconds: float, deadline: float, first: bool = True) -> dict:
+    """P19: core search (capopt.core) on this worker for `seconds`, from the pattern of the k largest projects in the
+    shared incumbent. The workers share the best pattern: each goes on from it after a local optimum, with random moves
+    of its own. A local optimum that beats it, or comes within 0.05%, becomes a schedule by a dive. All but the `first`
+    worker leave the incumbent's own pattern with such moves right away: checking that it is a local optimum takes
+    one worker a few seconds."""
+    from .core import Pattern, core_search, largest
+    start, shared = time.time(), _W["core"]
+    twin = _W["model"] if _W["model"].encoding == "pulse" else _twin()
+    while _W["best_val"].value == np.inf:
+        if time.time() - start > seconds or _W["stop"].value:
+            return {"found": [], "lps": 0, "optima": 0, "seconds": 0.0, "best": np.inf}
+        time.sleep(0.05)
+    big = largest(twin, k)
+    with _W["lock"]:
+        st = [int(s) for s in _W["best_starts"][:]]
+    lp, found = Pattern(twin, _highs(twin, [], True, np.inf), big), []
+
+    def optimum(v: float, pattern: dict) -> dict:
+        with _W["lock"]:
+            top = float(shared[0].value)
+            near = v < top + 5e-4 * abs(v) and abs(v - top) > 1e-9 * abs(v)
+            if v < top:
+                shared[0].value = v
+                shared[1][:len(big)] = [pattern[p] for p in big]
+        if near and v < _W["best_val"].value:
+            s, _ = lp_dive(twin, _lp_solver(twin), 4, None,
+                           lambda b: bool(_W["stop"].value) or time.time() > deadline, fixed=pattern)
+            obj = objective(twin.inst, s) if s is not None else np.inf
+            if obj < _W["best_val"].value:
+                _offer(s, obj)
+                found.append((time.time() - t0, obj))
+            elif obj < np.inf and _W.get("second") is not None:
+                _offer_second(s, obj)
+        with _W["lock"]:
+            return dict(zip(big, [int(s) for s in shared[1][:len(big)]]))
+
+    best, _, optima = core_search(lp, {p: st[p] for p in big}, np.random.default_rng(seed),
+                                  min(seconds, deadline - time.time()), kick_first=not first, stop=lambda: bool(_W["stop"].value),
+                                  optimum=optimum)
+    return {"found": found, "lps": lp.lps, "optima": optima, "seconds": time.time() - start, "best": float(best)}
+
+
+def _core_lns_task(core_args: tuple, seconds: float, lns_args: tuple) -> dict:
+    """P19: core search first, then LNS on the same worker."""
+    c = _core_task(*core_args)
+    r = _lns_task(max(0.0, seconds - c["seconds"]), *lns_args)
+    return dict(r, found=c.pop("found") + r["found"], core=c)
 
 
 def _join(second: tuple, ring: tuple | None) -> None:
@@ -896,7 +946,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                    tree_pulse: bool = False, tree_basis: bool = False,
                    lp_dives: int = 0, lns_restart: float = 0.0,
                    dive_tree: bool = False, lns_refill: bool = False,
-                   lns_stay: bool = False, lns_split: int = 0) -> ParallelResult:
+                   lns_stay: bool = False, lns_split: int = 0,
+                   core_workers: int = 0, core_seconds: float = 10.0, core_size: int = 16) -> ParallelResult:
     """Solve the fixed-last-year model for one L to proven optimality with split-and-solve.
 
     Leaves wait in a best-first queue. With `slice_seconds`, a leaf that is still open after its time slice comes back
@@ -980,6 +1031,8 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         leaves found that was not good enough to be the incumbent, while the others improve the incumbent. The two
         share nothing until the second one takes the lead; then all of them improve its schedule. As with lns_restart,
         after lp_dives the leaves' cutoff_after counts from the end of the ramp-up. Not together with lns_restart.
+    core_workers (P19, E97): this many LNS workers spend their first core_seconds in a search over the start years of the
+        core_size largest projects, with the LP placing all the others anew for every move (capopt.core).
     lns_rins (E39): LNS also uses the LP-disagreement neighbourhood (see _lns_task).
     lns_alns (E20): adaptive neighbourhood selection in LNS (see _lns_task). The log totals tries/wins/seconds per kind.
     layer_cuts (E55): rounds of MIR cuts on the shortfall rows at the root (layers.mir_loop), shipped to the workers.
@@ -1037,6 +1090,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
     free_slots = list(range(workers))
     census: list[tuple[float, float, int, str, int]] = []
     lns_kinds: list[list] = []  # (final bound, seconds, nodes, status, split count)
+    cores: list[dict] = []  # P19: what each core search did
     late_wins = np.zeros(4, dtype=np.int64)  # E69: LNS wins, late wins, merged, thrown away
     trace: list[tuple[float, float]] = []
     if incumbent is not None:
@@ -1063,7 +1117,9 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                                          str(cuts_path) if (cut_rounds or layer_cuts) else None, rel_gap, live,
                                          steal,
                                          proof_options, low_priority, primal_options, priority, gbound,
-                                         ring, second, ctx.Value("q", 0, lock=False) if dive_tree else None))
+                                         ring, second, ctx.Value("q", 0, lock=False) if dive_tree else None,
+                                         (ctx.Value("d", np.inf, lock=False), ctx.Array("q", core_size, lock=False))
+                                         if core_workers > 0 else None))
     try:
         warm = [pool.submit(_noop) for _ in range(workers)]  # start spawning now; the master works meanwhile
         ready: list[float] = []  # when each start-up task finished (about when the workers came up)
@@ -1090,7 +1146,10 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
 
         def start_lns() -> list:  # E37: LNS stops at the solve's time limit too
             secs = max(0.0, min(lns_seconds, time_limit - (time.time() - t0)))
-            return [pool.submit(_lns_task, secs, *a) for a in lns_args]
+            core = (core_seconds, t0 + time_limit)
+            return [pool.submit(_core_lns_task, (core_size, a[0], t0, *core, i == lns_workers - 1), secs, a)
+                    if i >= lns_workers - core_workers
+                    else pool.submit(_lns_task, secs, *a) for i, a in enumerate(lns_args)]
         if lns_first > 0 and best_val.value < np.inf:  # E24: every worker on LNS first, then the ramp-up
             burst = [pool.submit(_lns_task, lns_first, 5000 + i + 7919 * seed, t0, 3.0, lns_big, None, lns_alns)
                      for i in range(workers)]
@@ -1321,6 +1380,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 lns.remove(f)
                 trace.extend(f.result()["found"])
                 dived += f.result().get("dives", [])
+                cores += [f.result()["core"]] if "core" in f.result() else []
                 log.append(f"lns: {f.result()['tries']} sub-MIPs, {f.result()['wins']} improvements")
                 lns_kinds.append(f.result().get("kinds", []))
                 late_wins += (f.result()["wins"], *f.result().get("late", (0, 0, 0)))
@@ -1497,6 +1557,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
         for f in lns:  # the tree finished first: stop and collect the LNS workers
             r = f.result()
             dived += r.get("dives", [])
+            cores += [r["core"]] if "core" in r else []
             trace.extend(r["found"])
             log.append(f"lns: {r['tries']} sub-MIPs, {r['wins']} improvements")
             lns_kinds.append(r.get("kinds", []))
@@ -1507,6 +1568,10 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
             log.append(f"lns restart: stalled {refills} times with no other schedule to move to")
         if stays:
             log.append(f"lns restart: stayed with the second search {stays} times when it stalled")
+        if cores:
+            log.append(f"core search: {len(cores)} workers, {sum(c['optima'] for c in cores)} local optima, "
+                       f"{sum(c['lps'] for c in cores)} LPs, {sum(c['seconds'] for c in cores):.1f} worker-seconds; best "
+                       f"pattern {min(c['best'] for c in cores):.6e}")
         if beside and dived:
             log.append(f"lp dives beside the tree: {len(dived)} of {lp_dives} ended, "
                        f"{sum(d['objective'] < np.inf for d in dived)} with a schedule, {sum(d['lps'] for d in dived)} "

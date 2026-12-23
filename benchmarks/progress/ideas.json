@@ -592,7 +592,7 @@
    "updated": "2026-12-23"
   },
   {
-   "id": "R7", "lane": "P", "status": "testing", "tier": 2, "option": "steal_after, lns_patience", "parent": "R2", "experiment": "E96",
+   "id": "R7", "lane": "P", "status": "testing", "tier": 2, "option": "steal_after", "parent": "R2", "experiment": "E96",
    "title": "Hand idle workers over in the tail of an optimality proof",
    "hypothesis": "Solving for the optimum, the tree workers are under half busy for 250-540 of 900 s: a few leaves in long slices are all that is left, while 12 LNS workers go on improving a schedule that is already optimal.",
    "change": "`steal_after=20` splits the weakest running leaf when workers idle, `lns_patience=60` sends LNS workers to the tree once a minute has brought nothing.",

@@ -235,3 +235,16 @@ def test_mega_first_puts_priority_projects_first():
     else:
         assert node.frac == root.frac
     assert node.n_frac == root.n_frac
+
+
+@pytest.mark.parametrize("cuts", [0, 3])
+def test_the_leftover_years_stay_exact_with_layers(tmp_path, monkeypatch, cuts):
+    """Every other last year goes through the LP trees (solve(year_trees)), with and without the shortfall cuts."""
+    raw = layered(3, ("short",))
+    path = write_instance(tmp_path, raw)
+    bf, _ = S.brute_force(I.from_dict(raw))
+    monkeypatch.setattr(solver, "lp_bound", lambda inst, L: -1e30)
+    r = solver.solve(str(path), workers=3, time_limit=120, n_leaves=4, quick_seconds=0.0, lns_workers=1, lns_seconds=2.0,
+                     sb_candidates=-1, tree_pulse=True, tree_basis=True, layer_cuts=cuts, year_trees=20.0)
+    assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
+    assert r.dual_bound <= bf + 1e-6 * abs(bf) and any("last-year trees" in line for line in r.log)
