@@ -115,7 +115,7 @@ def _year_grow(L: int, nodes: list | None, cutoff: float, k: int, seconds: float
 
 def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: str, k: int, seconds: float,
                       workers: int | None = None, log: list[str] | None = None, turn: float = 1.0,
-                      cuts: int = 0) -> None:
+                      cuts: int = 0, spread: int = 8) -> None:
     """R6 (E89): one best-first LP tree per last year whose bound in `lp` is below `cutoff`, on the pulse model with each
     LP starting from its parent's basis; the bounds they reach are written back to `lp`. Every year has a home worker
     that keeps its model and LP solver. The trees grow in turns of `turn` seconds, and after each turn a tree shares its
@@ -124,7 +124,8 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
     A year with an LP-integral node below the cutoff cannot be settled by LPs; it, and whatever is open after
     `seconds`, keeps its better bound and needs a proof of its own. The alternative is one solve_parallel call per year,
     each with a new pool and ramp-up.
-    cuts: rounds of MIR cuts on the shortfall rows (E55) at the root of each tree, for instances with layers."""
+    cuts: rounds of MIR cuts on the shortfall rows (E55) at the root of each tree, for instances with layers.
+    spread: start at most this many workers per year (each has a model to build), and split a tree into as many parts."""
     import multiprocessing as mp
     from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
     t0 = time.time()
@@ -132,7 +133,7 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
     if not todo or seconds <= 0:
         return
     ctx, k = mp.get_context("spawn"), 4 if k < 0 else max(1, k)  # -1 = auto: these trees take the narrow choice
-    n = min(workers or os.cpu_count() or 1, 8 * len(todo))
+    n = min(workers or os.cpu_count() or 1, spread * len(todo))
     pools = [ProcessPoolExecutor(1, mp_context=ctx, initializer=_years_init, initargs=(name, balance)) for _ in range(n)]
     floor = {L: np.inf for L in todo}  # the lowest bound among each year's pruned nodes
     stuck: dict[int, float] = {}
@@ -167,7 +168,7 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
                     stuck[L] = min([stuck.get(L, np.inf)] + [x.bound for x in nodes])
                 elif nodes:
                     nodes.sort()
-                    parts = max(1, min(len(nodes), 8, len(free) - len(queue)))  # idle workers get a share each
+                    parts = max(1, min(len(nodes), spread, len(free) - len(queue)))  # idle workers get a share each
                     helped += parts - 1
                     queue += [(L, nodes[i::parts]) for i in range(parts)]
         left_open = dict(stuck)

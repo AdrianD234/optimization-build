@@ -29,8 +29,8 @@ def _arg(flag: str, default: str) -> str:
 def best_known(sc: str) -> float:
     vals = []
     for f in (CPO / "results").glob(f"e9*/{sc}__*.json"):
-        vals.append(float(json.loads(f.read_text(encoding="utf-8"))["objective"]))
-        vals.append(float(json.loads(f.read_text(encoding="utf-8"))["reference_objective"]))
+        run = json.loads(f.read_text(encoding="utf-8"))
+        vals += [float(run[key]) for key in ("objective", "reference_objective") if run.get(key) is not None]
     return min(vals)
 
 
@@ -49,7 +49,7 @@ def main() -> None:
         root, rows = lp_bound(inst, L), []
         for gap in [float(g) for g in _arg("--gaps", "1e-3,1e-4,1e-5").split(",")]:
             lp, log, t0 = {L: root}, [], time.time()
-            settle_last_years(str(path), lp, best - gap * abs(best), "cumulative", k, seconds, workers, log)
+            settle_last_years(str(path), lp, best - gap * abs(best), "cumulative", k, seconds, workers, log, spread=workers)
             took = time.time() - t0
             rows.append({"gap": gap, "bound": lp[L], "seconds": took, "log": log})
             print(f"| {sc} | {100 * (best - root) / abs(best):.3f}% | {gap:g} | {100 * (best - lp[L]) / abs(best):.4f}% | "
