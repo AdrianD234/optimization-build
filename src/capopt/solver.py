@@ -122,7 +122,7 @@ def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: s
     todo = sorted((L for L in lp if lp[L] < cutoff), key=lambda L: lp[L])
     if not todo or seconds <= 0:
         return
-    ctx, k = mp.get_context("spawn"), max(1, k)
+    ctx, k = mp.get_context("spawn"), 4 if k < 0 else max(1, k)  # -1 = auto: these trees take the narrow choice
     n = min(workers or os.cpu_count() or 1, 8 * len(todo))
     pools = [ProcessPoolExecutor(1, mp_context=ctx, initializer=_years_init, initargs=(name, balance)) for _ in range(n)]
     floor = {L: np.inf for L in todo}  # the lowest bound among each year's pruned nodes
@@ -292,7 +292,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
           mega_first: int = 0, layer_cuts: int = 0, lp_dives: int = 0,
           lns_restart: float = 0.0, dive_tree: bool = False,
           lns_refill: bool = False, year_trees: float = 0.0,
-          lns_stay: bool = False) -> Result:
+          lns_stay: bool = False, lns_split: int = 0) -> Result:
     """capopt's default pipeline (ladder rung I9: split-and-solve, 60 leaves, 1.5 s quick try, no static leaf cutoff).
     See docs/EXPERIMENTS.md for why each default was chosen.
     lns_big: the big-project LNS neighbourhood (E13), on by default (it only acts when lns_workers > 0).
@@ -327,6 +327,8 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     an LP tree, all of them side by side with idle cores helping, for up to this many seconds; only the years still open after
     that get a proof of their own (see settle_last_years). 0 = off.
     lns_stay (P17, E92): with lns_restart, do not go back to a schedule that has not improved since LNS stalled on it.
+    lns_split (P18, E95): this many LNS workers improve the leaves' best schedule from the start, apart from the others,
+    until they take the lead (see solve_parallel). 0 = off.
     lns_refill (P13, E86): with lns_restart, a stall with no other schedule at hand makes new leaves look for one.
     dive_tree (P12, E85): with lp_dives, the tree starts beside the dives, not after them (see solve_parallel).
     lns_restart (P11, E84): when LNS gains almost nothing for this many seconds, move it to another schedule that the
@@ -487,7 +489,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
                            lns_merge=lns_merge, lns_sub_gap=lns_sub_gap,
                            lns_cross=lns_cross, lazy_rampup=lazy_rampup, tree_pulse=tree_pulse, tree_basis=tree_basis,
                            lp_dives=lp_dives, lns_restart=lns_restart, dive_tree=dive_tree, lns_refill=lns_refill,
-                           lns_stay=lns_stay)
+                           lns_stay=lns_stay, lns_split=lns_split)
         log += [f"L={L}: " + s for s in r.log] + [f"L={L}: obj {r.objective:.6f} proven {r.proven} {r.seconds:.1f}s"]
         status[L] = "solved" if r.proven else "time limit"
         proven_all &= r.proven

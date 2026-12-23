@@ -60,3 +60,43 @@ def test_the_schedule_and_the_bound_stay_honest_while_lns_changes_places(instanc
     assert r.dual_bound <= r.objective + 1e-9 * abs(r.objective)
     assert r.objective <= min(v for _, v in r.trace) + 1e-9 * abs(r.objective)
     assert not any("moved to inf" in line for line in r.log)  # LNS is never sent to an empty slot
+
+
+def test_joining_happens_once_and_empties_the_ring():
+    """P18: the second search leads: one search again, and the crossover starts from its schedules only."""
+    second, ring = _slot(3, 5.0), ([0] * 6, SimpleNamespace(value=4))
+    P._join(second, ring)
+    assert second[2].value == 2 and ring[1].value == 0 and second[0].value == 5.0
+    ring[1].value = 3
+    P._join(second, ring)  # a worker that was still busy with the old turn
+    assert second[2].value == 2 and ring[1].value == 3
+
+
+@pytest.mark.parametrize("dives", [0, 4])
+@pytest.mark.parametrize("seed", [3, 5])
+def test_solve_with_two_searches_matches_brute_force(tmp_path, seed, dives):
+    raw = S.tiny(6, 9, 100, seed, True, 0.8, 1.0)
+    path = write_instance(tmp_path, raw)
+    bf, _ = S.brute_force(I.from_dict(raw))
+    r = solver.solve(str(path), workers=4, time_limit=60, n_leaves=6, quick_seconds=0.0, lns_workers=3,
+                     lns_seconds=3.0, slice_seconds=1.0, lns_cross=4, lns_merge=True, lp_dives=dives, lns_split=2)
+    assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
+
+
+@pytest.mark.parametrize("cross", [0, 4])
+def test_the_schedule_and_the_bound_stay_honest_with_two_searches(instances, cross):
+    inst = instances["P100_growth_penalised"]
+    r = P.solve_parallel(inst.name, inst.min_last_year(), 5, time_limit=15.0, n_leaves=8, slice_seconds=2.0,
+                         lns_workers=3, lns_seconds=15.0, lns_alns=True, lns_cross=cross, lns_merge=True, lp_dives=4,
+                         sb_candidates=2, lns_split=2, cutoff_after=5.0)
+    ev = evaluate(inst, r.starts)
+    assert ev["feasible"] and ev["objective"] == pytest.approx(r.objective, rel=1e-9)
+    assert r.dual_bound <= r.objective + 1e-9 * abs(r.objective)
+    assert r.objective <= min(v for _, v in r.trace) + 1e-9 * abs(r.objective)
+    print([line for line in r.log if "lns split" in line])
+
+
+def test_two_ways_to_run_a_second_search_are_refused_together(instances):
+    inst = instances["P100_growth_penalised"]
+    with pytest.raises(ValueError, match="lns_split"):
+        P.solve_parallel(inst.name, inst.min_last_year(), 4, lns_workers=2, lns_restart=5.0, lns_split=1)
