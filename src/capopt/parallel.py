@@ -469,10 +469,11 @@ def _offer(starts: np.ndarray, obj: float) -> None:
             _W["best_starts"][:] = [int(s) for s in starts]
 
 
-def _offer_second(starts: np.ndarray, obj: float) -> None:
-    """P11: keep the best schedule of the second search (see solve_parallel's lns_restart)."""
+def _offer_second(starts: np.ndarray, obj: float, force: bool = False) -> None:
+    """P11: keep the best schedule of the second search (see solve_parallel's lns_restart).
+    force (P19): take it whatever its value, for a schedule from a better pattern of large projects."""
     with _W["lock"]:
-        if obj < _W["second"][0].value:
+        if obj < _W["second"][0].value or (force and _W["second"][2].value == 0):
             _W["second"][0].value = obj
             _W["second"][1][:] = [int(s) for s in starts]
 
@@ -533,14 +534,18 @@ def _core_task(k: int, seed: int, t0: float, seconds: float, deadline: float, fi
                 shared[0].value = v
                 shared[1][:len(big)] = [pattern[p] for p in big]
         if near and v < _W["best_val"].value:
-            s, _ = lp_dive(twin, _lp_solver(twin), 4, None,
-                           lambda b: bool(_W["stop"].value) or time.time() > deadline, fixed=pattern)
-            obj = objective(twin.inst, s) if s is not None else np.inf
+            obj, s = np.inf, None
+            for width in (1, 4):
+                got, _ = lp_dive(twin, _lp_solver(twin), width, None,
+                                 lambda b: bool(_W["stop"].value) or time.time() > deadline, fixed=pattern)
+                val = objective(twin.inst, got) if got is not None else np.inf
+                if val < obj:
+                    obj, s = val, got
             if obj < _W["best_val"].value:
                 _offer(s, obj)
                 found.append((time.time() - t0, obj))
             elif obj < np.inf and _W.get("second") is not None:
-                _offer_second(s, obj)
+                _offer_second(s, obj, force=v < top)
         with _W["lock"]:
             return dict(zip(big, [int(s) for s in shared[1][:len(big)]]))
 

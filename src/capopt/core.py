@@ -68,6 +68,8 @@ def core_search(lp: Pattern, start: dict[int, int], rng: np.random.Generator, se
     once. Moves the reduced costs rule out cost no LP. In a local optimum `optimum(value, pattern)` is called; it returns
     the pattern to go on from, and `kick` of its projects move at random by up to `reach` years.
     kick_first: treat the start as a local optimum. A start year the model does not offer is moved to the nearest one.
+    When the time is up in the middle of a descent, `optimum` is called for the best pattern so far all the same.
+    Moves whose bound promises less than 0.01% are skipped: they cost as many LPs as the others.
     Returns (best value, its pattern, local optima met)."""
     end = time.time() + seconds
     cur = {p: min(lp.at[p], key=lambda o: abs(o - start[p])) for p in lp.at}
@@ -81,11 +83,13 @@ def core_search(lp: Pattern, start: dict[int, int], rng: np.random.Generator, se
     order: list[tuple[int, int, bool]] = [(p, s, False) for p in big for s in lp.at[p]]
     order += [(p, q, True) for i, p in enumerate(big) for q in big[i + 1:]]
     order = [order[i] for i in rng.permutation(len(order))]
+    told = val  # the best value `optimum` has seen (the start needs no telling)
     best, optima, k, idle = (val, dict(cur)), 0, 0, len(order) if kick_first else 0
     while time.time() < end and not stop():
         if idle >= len(order):
             optima += 1
             base = optimum(val, dict(cur)) if val < np.inf else best[1]
+            told = min(told, val)
             for _ in range(20):
                 new = dict(base)
                 for p in rng.choice(big, size=min(kick, len(big)), replace=False):
@@ -110,7 +114,7 @@ def core_search(lp: Pattern, start: dict[int, int], rng: np.random.Generator, se
         move = ((a, cur[b]), (b, cur[a])) if swap else ((a, b),)
         if any(s == cur[p] or s not in lp.at[p] for p, s in move):
             continue
-        if sum(gain[p][lp.at[p][s]] for p, s in move) > -1e-6 * abs(val):
+        if sum(gain[p][lp.at[p][s]] for p, s in move) > -1e-4 * abs(val):
             continue
         for p, s in move:
             lp.place(p, s)
@@ -124,4 +128,6 @@ def core_search(lp: Pattern, start: dict[int, int], rng: np.random.Generator, se
         else:
             for p, _ in move:
                 lp.place(p, cur[p])
+    if best[0] < told and not stop():
+        optimum(*best)
     return best[0], best[1], optima
