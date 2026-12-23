@@ -21,7 +21,7 @@ import numpy as np
 from . import instance as I
 from .evaluate import evaluate
 from .formulation import last_year_model
-from .parallel import Node, _branch, _lp_node, ramp_up, solve_parallel
+from .parallel import Node, _branch, _lp_node, solve_parallel
 from .solve import new_highs
 
 
@@ -69,38 +69,109 @@ class _LPTree:
                 heapq.heappush(self.heap, child)
 
 
-def year_tree(name: str, L: int, balance: str, cutoff: float, k: int, seconds: float) -> tuple[float, bool, int]:
-    """R6 (E89): settle one last year on one core with a best-first LP tree on the pulse model, each LP starting from
-    its parent's basis. Returns (a lower bound on MIP(L), whether no node below `cutoff` is left, open nodes). The
-    model carries no layer cuts; its LPs are relaxations either way."""
-    model = last_year_model(I.load(name), L, "pulse", balance)
-    model.aux["keep_basis"] = True
-    bounds: list[float] = []
-    nodes, _ = ramp_up(model, 1_000_000, cutoff, k, pruned_bounds=bounds, deadline=time.time() + seconds)
-    return min([n.bound for n in nodes] + bounds, default=np.inf), not nodes, len(nodes)
+_YEARS: dict = {}  # worker side: the pulse model of every last year this worker has met
+
+
+def _years_init(name: str, balance: str) -> None:
+    _YEARS.clear()
+    _YEARS.update(inst=I.load(name), balance=balance, models={})
+
+
+def _year_grow(L: int, nodes: list | None, cutoff: float, k: int, seconds: float) -> tuple[float, float, list, int]:
+    """One task of settle_last_years: grow the best-first LP tree of last year L below `nodes` (None = from its root) on
+    this worker for `seconds`. Returns (lowest bound among the nodes pruned at the cutoff, bound of an LP-integral node
+    below it or inf, the nodes still open, nodes expanded)."""
+    import heapq
+    end = time.time() + seconds
+    model = _YEARS["models"].get(L)
+    if model is None:
+        model = _YEARS["models"][L] = last_year_model(_YEARS["inst"], L, "pulse", _YEARS["balance"])
+        model.aux["keep_basis"] = True
+    if nodes is None:
+        root = _lp_node(model, [])
+        nodes = [] if root is None else [root]
+    heap, floor, stuck, grown = [n for n in nodes if n.bound < cutoff], np.inf, np.inf, 0
+    floor = min([n.bound for n in nodes if n.bound >= cutoff], default=np.inf)
+    heapq.heapify(heap)
+    while heap and time.time() < end:
+        if not heap[0].frac:  # LPs cannot settle this one: leave the year to a proof of its own
+            stuck = heap[0].bound
+            break
+        grown += 1
+        for child in _branch(model, heapq.heappop(heap), k, None, cutoff):
+            if child is not None and child.bound < cutoff:
+                heapq.heappush(heap, child)
+            elif child is not None:
+                floor = min(floor, child.bound)
+    return floor, stuck, heap, grown
 
 
 def settle_last_years(name: str, lp: dict[int, float], cutoff: float, balance: str, k: int, seconds: float,
-                      workers: int | None = None, log: list[str] | None = None) -> None:
-    """R6 (E89): one LP tree per last year whose bound in `lp` is below `cutoff`, side by side on one worker pool, and
-    the bounds they reach written back to `lp`. A year that is still open keeps its better bound and needs a proof of
-    its own. The alternative is one solve_parallel call per year, each with a new pool and ramp-up."""
+                      workers: int | None = None, log: list[str] | None = None, turn: float = 1.0) -> None:
+    """R6 (E89): one best-first LP tree per last year whose bound in `lp` is below `cutoff`, on the pulse model with each
+    LP starting from its parent's basis; the bounds they reach are written back to `lp`. Every year has a home worker
+    that keeps its model and LP solver. The trees grow in turns of `turn` seconds, and after each turn a tree shares its
+    open nodes with the workers that have run out of work, so a hard year gets the cores the easy ones no longer need.
+    (One pool in which any worker takes any year's next LP spent its time building models: 20 workers x 19 years.)
+    A year with an LP-integral node below the cutoff cannot be settled by LPs; it, and whatever is open after
+    `seconds`, keeps its better bound and needs a proof of its own. The alternative is one solve_parallel call per year,
+    each with a new pool and ramp-up. The models carry no layer cuts; the LPs are relaxations either way."""
     import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
     t0 = time.time()
     todo = sorted((L for L in lp if lp[L] < cutoff), key=lambda L: lp[L])
     if not todo or seconds <= 0:
         return
-    n = min(len(todo), workers or os.cpu_count() or 1)
-    with ProcessPoolExecutor(n, mp_context=mp.get_context("spawn")) as ex:
-        futs = {L: ex.submit(year_tree, name, L, balance, cutoff, k, seconds) for L in todo}
-        out = {L: f.result() for L, f in futs.items()}
-    for L, (bound, _, _) in out.items():
-        lp[L] = max(lp[L], bound)
+    ctx, k = mp.get_context("spawn"), max(1, k)
+    n = min(workers or os.cpu_count() or 1, 8 * len(todo))
+    pools = [ProcessPoolExecutor(1, mp_context=ctx, initializer=_years_init, initargs=(name, balance)) for _ in range(n)]
+    floor = {L: np.inf for L in todo}  # the lowest bound among each year's pruned nodes
+    stuck: dict[int, float] = {}
+    queue: list[tuple[int, list | None]] = [(L, None) for L in todo]  # parts of trees waiting for a worker
+    free, knows = list(range(n)), [set() for _ in range(n)]  # knows: the years a worker holds a model of
+    tasks: dict = {}
+    grown, helped = 0, 0
+    try:
+        for ex in pools:
+            ex.submit(os.getpid)  # start them all now
+        while (queue or tasks) and time.time() - t0 < seconds:
+            while queue and free:
+                L, nodes = queue.pop(0)
+                if L in stuck:
+                    stuck[L] = min([stuck[L]] + [x.bound for x in nodes or []])
+                    continue
+                w = min(free, key=lambda w: (L not in knows[w], len(knows[w])))
+                free.remove(w)
+                knows[w].add(L)
+                left = seconds - (time.time() - t0)
+                tasks[pools[w].submit(_year_grow, L, nodes, cutoff, k, max(0.0, min(turn, left)))] = (w, L, nodes)
+            done, _ = wait(list(tasks), timeout=0.5, return_when=FIRST_COMPLETED)
+            for f in done:
+                w, L, _ = tasks.pop(f)
+                free.append(w)
+                low, hit, nodes, m = f.result()
+                grown += m
+                floor[L] = min(floor[L], low)
+                if hit < np.inf:
+                    stuck[L] = min([stuck.get(L, np.inf)] + [x.bound for x in nodes])
+                elif nodes:
+                    nodes.sort()
+                    parts = max(1, min(len(nodes), 8, len(free) - len(queue)))  # idle workers get a share each
+                    helped += parts - 1
+                    queue += [(L, nodes[i::parts]) for i in range(parts)]
+        left_open = dict(stuck)
+        for L, nodes in queue + [(L, nodes) for _, L, nodes in tasks.values()]:  # what the deadline cut off
+            b = lp[L] if nodes is None else min(x.bound for x in nodes)
+            left_open[L] = min(left_open.get(L, np.inf), b)
+    finally:
+        for ex in pools:
+            ex.shutdown(wait=False, cancel_futures=True)
+    for L in todo:
+        lp[L] = max(lp[L], min(floor[L], left_open.get(L, np.inf)))
     if log is not None:
-        left = [f"L={L} ({nodes} nodes)" for L, (_, closed, nodes) in out.items() if not closed]
-        log.append(f"last-year trees: {len(todo) - len(left)} of {len(todo)} settled in {time.time() - t0:.1f}s"
-                   + (f"; still open: {', '.join(left)}" if left else ""))
+        log.append(f"last-year trees: {len(todo) - len(left_open)} of {len(todo)} settled in {time.time() - t0:.1f}s, "
+                   f"{grown} nodes, {helped} parts handed to idle workers"
+                   + (f"; still open: {', '.join(f'L={L}' for L in sorted(left_open))}" if left_open else ""))
 
 
 def _warm_starts(inst: I.Instance, starts: dict) -> np.ndarray:
@@ -253,7 +324,7 @@ def solve(name: str, workers: int | None = None, time_limit: float = 900.0, n_le
     lp_dives (P7, E79): on a cold start, build the first schedules from this many LP dives on the pulse twin; the tree
     starts only if none of them is within rel_gap of the root LP bound (see solve_parallel). 0 = off.
     year_trees (R6, E89): once the main last year is solved, give every other last year that its LP bound cannot prune
-    an LP tree on one core for up to this many seconds, all of them side by side; only the years still open after
+    an LP tree, all of them side by side with idle cores helping, for up to this many seconds; only the years still open after
     that get a proof of their own (see settle_last_years). 0 = off.
     lns_stay (P17, E92): with lns_restart, do not go back to a schedule that has not improved since LNS stalled on it.
     lns_refill (P13, E86): with lns_restart, a stall with no other schedule at hand makes new leaves look for one.

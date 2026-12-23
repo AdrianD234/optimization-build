@@ -1868,7 +1868,7 @@ With `lns_refill` (off by default), while LNS is stalled and no other schedule w
 
 A solve handles one last year at a time. The main one gets the dives, the tree and LNS; the others are pruned by their root LP bound, and each one that is not gets a proof of its own afterwards, with a new worker pool and ramp-up. In the stored screen runs of the other scenarios none or one is left. On s1500_P50 it is 17-19: at 1% with dives the main year is solved at 20.8 s and the certificate comes at 87.6 s.
 
-`year_trees=seconds` (off by default) gives all of them an LP tree at once, one core each, on the pulse model with each LP started from its parent's basis.
+`year_trees=seconds` (off by default) gives all of them an LP tree at once, on the pulse model with each LP started from its parent's basis. The first version gave each year one core.
 
 * **One core** (`year_trees.py`, at most 20 s per year, incumbent 0.6 times the gap off the reference, 4 branching candidates; other programs busy):
 
@@ -1883,7 +1883,18 @@ A solve handles one last year at a time. The main one gets the dives, the tree a
 | the other 6; and at 1% all but the s1500 pair | | 0 | | | |
 
 * Branching on the first candidate instead of the best of 4 settles only 13 and 7 of the 19 years at 0.5%, and is a little faster (1.9-3.3 s) on the two cfadsds cases.
-* **Next**: 18 timed runs with `year_trees=30`.
+* **First version, timed** (dives with restarts, * = load-tagged): s1500_P50 at 1% certified at 37.6 s* and 60.9 s* (the same arm without it: >90 s* and >90 s*, on a much busier machine; dives alone 87.6 s). But the slowest year held up the rest (25-31 s), and on cfadsds_P95high, with one leftover year, a single core took 14.7 s where the old proof takes about 5: 34-36 s* against 25 s*.
+* **How to share the cores** (seconds to settle all years, 20 workers, same incumbents; the machine was busier for the last column than for the second):
+
+| Scenario | Gap | Years | Any worker takes any year's next LP | Home worker per year, idle ones take over open nodes |
+|---|---|---|---|---|
+| s1500_P50 | 1% | 10 | 10.0 | **6.1** |
+| s1500_P50high | 1% | 11 | 18.2 | **6.1** |
+| s1500_P50, s1500_P50high | 0.5% | 19 | none settled in 30 | 9 and 5 settled in 30 |
+| cfadsds_P95high | 0.5% | 1 | 2.2 | 2.4 |
+
+* With one queue for all, 20 workers build up to 19 models each and hardly solve anything. The solver now uses the second scheme.
+* **Next**: the 18 timed runs again.
 
 ### E87-E88: the new cold start with the fairness layers (P14, R5)
 

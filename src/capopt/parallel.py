@@ -1395,7 +1395,7 @@ def solve_parallel(name: str, L: int, workers: int | None = None, n_leaves: int 
                 hungry = lns_refill and stalled and not turn % 2 and second[0].value == np.inf
                 if lns_stay and stalled and turn % 2 and best_val.value > left_at - 1e-4 * abs(left_at):
                     stays, since, stalled = stays + 1, [], False  # nothing new where LNS came from: go on here
-                if stalled and not hungry:
+                if stalled and (turn % 2 or second[0].value < np.inf):  # never move to an empty slot
                     with lock:
                         if _turn(second, ring, turn):
                             log.append(f"lns restart: stalled at {v:.6e} after {now - t0:.1f}s, moved to "

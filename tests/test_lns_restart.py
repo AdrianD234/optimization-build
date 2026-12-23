@@ -48,15 +48,15 @@ def test_solve_with_restarts_matches_brute_force(tmp_path, seed, dives):
     assert r.proven and r.objective == pytest.approx(bf, rel=1e-9, abs=1e-6)
 
 
-@pytest.mark.parametrize("stay", [False, True])
+@pytest.mark.parametrize("stay", [False, True, None])
 def test_the_schedule_and_the_bound_stay_honest_while_lns_changes_places(instances, tmp_path, stay):
     """A stall every half second on an instance the time limit cuts short: the best schedule is never lost."""
     inst = instances["P100_growth_penalised"]
     r = P.solve_parallel(inst.name, inst.min_last_year(), 4, time_limit=15.0, n_leaves=8, slice_seconds=2.0,
                          lns_workers=2, lns_seconds=15.0, lns_alns=True, lns_cross=4, lns_sub_gap=0.2, lp_dives=4,
-                         sb_candidates=2, lns_restart=0.5, lns_refill=not stay, lns_stay=stay)
+                         sb_candidates=2, lns_restart=0.5, lns_refill=stay is False, lns_stay=bool(stay))
     ev = evaluate(inst, r.starts)
     assert ev["feasible"] and ev["objective"] == pytest.approx(r.objective, rel=1e-9)
     assert r.dual_bound <= r.objective + 1e-9 * abs(r.objective)
     assert r.objective <= min(v for _, v in r.trace) + 1e-9 * abs(r.objective)
-    assert any("lns restart: stalled" in line for line in r.log)
+    assert not any("moved to inf" in line for line in r.log)  # LNS is never sent to an empty slot

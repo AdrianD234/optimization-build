@@ -179,10 +179,10 @@
    "id": "R6", "lane": "P", "status": "testing", "tier": 1, "option": "year_trees", "parent": "R2", "experiment": "E89",
    "title": "Settle the leftover last years side by side",
    "hypothesis": "After the main last year, every other one that its LP bound cannot prune gets a proof of its own, one after the other, each with a new worker pool and ramp-up (3-5 s). On s1500_P50 there are up to 19: at 1% with dives the main year is done at 20.8 s and the other 17 take 67 s more. cfadsds_P95high has one, 5 s of its 25.",
-   "change": "`year_trees=seconds`: one pool, one core per leftover year, a best-first LP tree on the pulse model with each LP started from its parent's basis. Only the years still open after that many seconds get their own proof.",
-   "assumptions": "Against a good incumbent these trees are small enough for one core.",
+   "change": "`year_trees=seconds`: a best-first LP tree per leftover year on the pulse model, each LP started from its parent's basis. Every year has a home worker; a worker without work takes over part of another year's open nodes. Only the years still open after that many seconds get their own proof.",
+   "assumptions": "Against a good incumbent these trees are small.",
    "drop_rule": "One core: fewer than half of the leftover years settled within 20 s on s1500_P50 at 1%. Timed: s1500_P50 at 1% less than 20% faster than the same arm without it.",
-   "result": "One core, at most 20 s per year: s1500_P50 settles 10 of 10 years at 1% (slowest 8 s) and 18 of 19 at 0.5%, s1500_P50high 11 of 11 (3 s) and 17 of 19; the single leftover year of s2000_P50, s2000_P50high, cfadsds_P95 and cfadsds_P95high at 0.5% takes 0.5-5 s. Timed screen queued.",
+   "result": "One core, at most 20 s per year: s1500_P50 settles 10 of 10 years at 1% (slowest 8 s) and 18 of 19 at 0.5%, s1500_P50high 11 of 11 (3 s) and 17 of 19; the single leftover year of s2000_P50, s2000_P50high, cfadsds_P95 and cfadsds_P95high at 0.5% takes 0.5-5 s. First version timed: s1500_P50 at 1% in 37.6 and 60.9 s (load-tagged) where the same arm without it needs more than 90, but slower on cfadsds_P95high with its one leftover year. With idle workers helping: 6.1 s for the 10-11 years at 1%, 2.4 s for the single year. Timed screen running again.",
    "counter_example": "It does not help while the main last year is still open, which is where most 0.5% runs of s1500_P50 stand at 90 s.",
    "updated": "2026-12-23"
   },

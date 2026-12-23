@@ -15,25 +15,30 @@ def _optimum(path, inst, L):
 
 
 @pytest.mark.parametrize("k", [1, 4])
-def test_a_tree_never_claims_more_than_the_year_can_do(tmp_path, k):
-    raw = S.tiny(6, 9, 100, 3, True, 0.8, 1.0)
-    path = write_instance(tmp_path, raw)
+def test_the_trees_never_claim_more_than_the_years_can_do(tmp_path, k):
+    path = write_instance(tmp_path, S.tiny(6, 9, 100, 3, True, 0.8, 1.0))
     inst = I.load(str(path))
-    L = inst.min_last_year()
-    opt = _optimum(path, inst, L)
-    step = 1e-3 * abs(opt)
-    bound, closed, _ = solver.year_tree(str(path), L, "cumulative", opt - step, k, 30.0)
-    assert closed and opt - step <= bound <= opt + 1e-6 * abs(opt)  # nothing in this year beats the cutoff
-    bound, closed, nodes = solver.year_tree(str(path), L, "cumulative", opt + step, k, 30.0)
-    assert not closed and nodes >= 1 and bound <= opt + 1e-6 * abs(opt)  # the optimum itself does: stays open
+    years = [L for L in range(inst.min_last_year(), inst.T)][:3]
+    best = min(_optimum(path, inst, L) for L in years)
+    lp, log = {L: -1e30 for L in years}, []
+    solver.settle_last_years(str(path), lp, best - 1e-3 * abs(best), "cumulative", k, 60.0, 2, log)
+    assert all(best - 1e-3 * abs(best) <= lp[L] for L in years) and f"{len(years)} of {len(years)} settled" in log[0]
+    lp = {L: -1e30 for L in years}
+    cut = best + 1e-3 * abs(best)
+    solver.settle_last_years(str(path), lp, cut, "cumulative", k, 60.0, 2)
+    # the optimum beats this cutoff, so the year it ends in must stay open with a bound at or below it. (Year by year
+    # the bounds cannot be checked this way: a schedule found for a later L may end earlier, where idle cash is cheaper.)
+    assert min(lp.values()) <= best + 1e-6 * abs(best)
 
 
-def test_out_of_time_the_year_stays_open_with_its_root_bound(tmp_path):
+def test_out_of_time_the_years_stay_open_with_their_old_bounds(tmp_path):
     path = write_instance(tmp_path, S.tiny(6, 9, 100, 3, True, 0.8, 1.0))
     inst = I.load(str(path))
     L = inst.min_last_year()
-    bound, closed, nodes = solver.year_tree(str(path), L, "cumulative", np.inf, 1, 0.0)
-    assert not closed and nodes == 1 and bound == pytest.approx(solver.lp_bound(inst, L), rel=1e-7)
+    lp, log = {L: solver.lp_bound(inst, L)}, []
+    old = dict(lp)
+    solver.settle_last_years(str(path), lp, np.inf, "cumulative", 1, 1e-6, 1, log)
+    assert lp == old and "still open" in log[0]
 
 
 @pytest.mark.parametrize("seed", [3, 5, 8])
