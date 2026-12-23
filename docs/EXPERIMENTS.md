@@ -1913,6 +1913,27 @@ A solve handles one last year at a time. The main one gets the dives, the tree a
 * A first round of runs was void: since `lns_refill` was added, a stalled LNS without it was sent to the second slot even when that was empty. Fixed, with a test; E84-E87 are not affected.
 * **Timed: dropped.** cfadsds_P95 with both layers at 1% still fails, on both seeds (1.62% and 1.53% left at 120 s, where the preset needs 77 and 52 s). On s1750_P95 at 0.5% LNS stayed up to 11 times and ended 0.54% and 0.56% off (0.51% and 0.50% without).
 
+### E94: what traps the search (tier 2)
+
+One part of the new cold start switched on at a time, on the two cases where the full set fails. "pulse" is the pulse tree from the parent's basis alone; * = load-tagged.
+
+| cfadsds_P95, both layers, 1%, 120 s | Seed 0 | Seed 1 |
+|---|---|---|
+| preset | 77.2 | 52.0* |
+| pulse | 99.6* | 76.5 |
+| pulse + 20 dives | fails (1.67% left) | fails (1.67%) |
+| pulse + early stopping, merging, crossover | 81.9* | fails (1.63%) |
+| pulse + 16 candidates, 60 s slices, `year_trees` | fails (1.68%) | 84.8* |
+
+| s1500_P50, solved for the optimum, 240 s | Schedule above the reference |
+|---|---|
+| pulse | 0.009% |
+| pulse + merging, crossover | 0.004% |
+| pulse + 20 dives | **0.612%** |
+
+* **The dives set the trap.** Both arms with nothing but dives added end on a schedule LNS cannot leave; merging and crossover alone do no harm on s1500_P50 and cost one of two seeds on cfadsds_P95. Dives still certify first on the s2000 and cfadsds_P50 cases (E87), so the way out is a search that does not depend on them (E95), not to drop them.
+* s1500_P50 at 0.5% was certified for the first time, without dives and with `year_trees`: 50.3* s with 16 candidates, 60.9* s with 60 s slices, 45.4* s with both. s1750_P95 at 0.5% is still open at 90 s with each of them (0.76-1.05% left).
+
 ### E87-E88: the new cold start with the fairness layers (P14, R5)
 
 The screens above use the scenarios without layers. With activity-class and regional fairness on, a cold certificate takes about twice as long (E54), and two of the new parts did not reach those models: the tree fell back to the step LPs whenever the shortfall cuts (E55) were on, because the cut rows were written for the step columns, and the dives ran without those cuts.
